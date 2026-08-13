@@ -1,0 +1,21 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+pydantic==2.10.4
+pydantic-settings==2.7.0
+rapidocr-onnxruntime==1.4.4
+opencv-python-headless==4.10.0.84
+# Guide pins numpy==1.26.4; it has no cp313 wheel and compiles from source.
+# 2.x is wheel-available and verified against rapidocr-onnxruntime 1.4.4.
+numpy==2.5.2
+pillow==11.1.0
+rapidfuzz==3.11.0
+
+# NOTE: rapidocr-onnxruntime hard-depends on `opencv-python` (the GUI build), so
+# listing `opencv-python-headless` here does not by itself keep libGL out. After
+# installing, drop the GUI build and reinstall headless:
+#
+#   pip uninstall -y opencv-python
+#   pip install --force-reinstall --no-deps opencv-python-headless==4.10.0.84
+#
+# Both wheels provide the same `cv2` module, so only one may be installed.

@@ -1,0 +1,17 @@
+[tool.ruff]
+target-version = "py313"
+line-length = 90
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+
+# RUF001-003 flag en dashes as "ambiguous unicode". They are deliberate prose
+# punctuation in docstrings and comments here, not homoglyph mistakes.
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+# DTZ is deliberately not selected. Every date this service handles is a civil
+# date printed on a card — a birthdate has no timezone, and attaching one would
+# shift it across a day boundary depending on where the server runs.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
