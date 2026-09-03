@@ -12,6 +12,9 @@ backend/samples/*.jpg
 frontend/node_modules/
 frontend/dist/
 
+# dev.sh pids and logs
+.dev/
+
 # local config and secrets
 .env
 .env.local

@@ -48,6 +48,23 @@ npm run dev            # http://localhost:5173
 The frontend defaults to `http://localhost:8000` and the token `dev-secret`.
 Override via `.env.local` — see `frontend/.env.example`.
 
+Once both halves install cleanly, `./dev.sh` does the above in one terminal:
+
+```bash
+./dev.sh                # both servers, logs interleaved, Ctrl-C stops both
+./dev.sh start -d       # detached — returns the shell
+./dev.sh stop           # stop both
+./dev.sh status
+./dev.sh logs [backend|frontend]
+```
+
+It caps `OMP_NUM_THREADS`, creates `backend/.env` from the example if missing,
+refuses to start over a port that is already held, and stops each server by
+process group — otherwise `uvicorn --reload`'s worker survives its parent and
+keeps port 8000. Pids and logs live in `.dev/`. It is a convenience over the
+two-terminal setup, not a replacement for understanding it: when something
+fails to start, the error is in `.dev/backend.log`.
+
 ## Verifying the backend
 
 Do this before touching the frontend. Debugging OCR through a UI you just wrote
