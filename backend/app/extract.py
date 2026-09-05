@@ -1,27 +1,39 @@
-"""Turn OCR blocks into structured fields.
+"""Turn OCR blocks into the fields a chosen document type carries.
 
-Two strategies, tried in order:
+The document type arrives with the image — the reviewer picked it before
+capturing — so this module never guesses what card it is looking at. It reads
+the field table for that type out of `documents.py` and works only within it.
+
+Three strategies, tried in order, each filling only what the last left empty:
 
 1. **Machine-readable zone.** Fixed-width, OCR-B, with a check digit on every
    field — deterministic parsing, not heuristics. Where an MRZ exists it beats
    OCR heuristics outright.
-2. **Label-anchored OCR.** Find the block whose text fuzzy-matches a known
+2. **Stacked layout.** For cards that print no field labels at all. One field's
+   own format anchors the column — a PhilHealth PIN is twelve digits and nothing
+   else on the card is — and the remaining fields are read off the lines below
+   it in order.
+3. **Label-anchored OCR.** Find the block whose text fuzzy-matches a known
    label, take the nearest block to its right (or below), and validate the
    candidate against the field's expected shape before accepting.
 
 Fixed coordinate ROIs are deliberately not used: "the birthdate is at
 (0.42, 0.31)" breaks the first time a card is redesigned, and breaks silently,
-producing plausible wrong values.
+producing plausible wrong values. The stacked layout is not that: it anchors on
+a value the card guarantees the shape of, and counts lines from there, so it
+survives the card moving, scaling, or being photographed at an angle.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from typing import Any
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 
 from rapidfuzz import fuzz
 
+from .documents import GENERIC, DocumentSpec, FieldSpec, LinePlacement
 from .schemas import Box, ExtractedField, TextBlock
 from .validate import (
     VALIDATORS,
@@ -38,6 +50,10 @@ from .validate import (
 # Re-measure this if the anchor table gains labels that resemble each other.
 LABEL_MATCH_THRESHOLD = 74.0
 
+# How closely the card's own wording must appear before we believe the capture
+# is the type that was picked. Deliberately loose: this only ever warns.
+MARKER_MATCH_THRESHOLD = 80.0
+
 # Geometry tolerances, in normalised units.
 _MIN_VERTICAL_OVERLAP = 0.35
 _MIN_HORIZONTAL_OVERLAP = 0.25
@@ -45,115 +61,351 @@ _MAX_RIGHT_GAP = 0.45
 _MAX_BELOW_GAP = 0.06
 _MAX_CANDIDATES = 3
 
-
-# The anchor table is data, not code, so adding a document type is a config
-# change. Order here is the order fields appear in the review form.
-FIELD_ANCHORS: dict[str, dict[str, Any]] = {
-    "surname": {
-        "labels": ["surname", "last name", "apelyido", "family name"],
-        "direction": "right_or_below",
-        "validator": "name",
-    },
-    "given_names": {
-        "labels": ["given names", "given name", "first name", "pangalan", "forenames"],
-        "direction": "right_or_below",
-        "validator": "name",
-    },
-    "middle_name": {
-        "labels": ["middle name", "gitnang apelyido", "middle initial"],
-        "direction": "right_or_below",
-        "validator": "name",
-    },
-    "birthdate": {
-        "labels": ["date of birth", "birthdate", "dob", "kapanganakan", "birth date"],
-        "direction": "right_or_below",
-        "validator": "birthdate",
-    },
-    "sex": {
-        "labels": ["sex", "gender", "kasarian"],
-        "direction": "right_or_below",
-        "validator": "sex",
-    },
-    "nationality": {
-        "labels": ["nationality", "citizenship"],
-        "direction": "right_or_below",
-        "validator": "name",
-    },
-    "id_number": {
-        "labels": [
-            "id no",
-            "id number",
-            "document no",
-            "licence no",
-            "license no",
-            "card no",
-            "crn",
-        ],
-        "direction": "right_or_below",
-        "validator": "id_number",
-    },
-    "expiry": {
-        "labels": ["date of expiry", "expiry date", "expires", "valid until"],
-        "direction": "right_or_below",
-        "validator": "expiry",
-    },
-    "address": {
-        "labels": ["address", "tirahan", "residence"],
-        "direction": "right_or_below",
-        "validator": "text",
-    },
-}
+# Blocks whose vertical spans overlap by this much are one printed line. Using
+# overlap rather than a fixed y band keeps it correct when the anchor line is
+# set in much larger type than the lines under it, which it usually is.
+_SAME_LINE_OVERLAP = 0.5
+# How far a line's left edge may drift from the anchor's and still belong to the
+# same column. Generous enough for a card photographed at a slight angle, tight
+# enough to exclude a signature or a logo elsewhere on the card.
+_STACK_LEFT_TOLERANCE = 0.10
+# How far a continuation block may sit from the end of the one it continues.
+# A printed line runs on rightward; a gap wider than this is a different thing
+# on the card, not the rest of the line.
+_STACK_CONTINUATION_GAP = 0.15
 
 
-def extract_fields(blocks: list[TextBlock]) -> tuple[dict[str, ExtractedField], str]:
-    """Extract every configured field, MRZ first and OCR as fallback.
+@dataclass
+class ExtractResult:
+    fields: dict[str, ExtractedField]
+    # How the values were actually read: "mrz_td3", "mrz_td1", "stacked", or
+    # "labels". Distinct from the document type, which the reviewer declared.
+    layout: str = "labels"
+    # Machine-readable codes about the document as a whole, not any one field.
+    notes: list[str] = dataclass_field(default_factory=list)
 
-    Returns the fields plus the detected document type. Fields that could not
-    be resolved are still present, with a null value and a warning — the review
-    form renders one editable input per configured field either way.
+
+def extract_fields(
+    blocks: list[TextBlock], document: DocumentSpec | None = None
+) -> ExtractResult:
+    """Extract the fields `document` declares, MRZ first and OCR as fallback.
+
+    Every declared field is present in the result, and fields the document does
+    not declare never are — the review form renders one editable input per
+    declared field, whether or not a value was found.
     """
-    mrz_lines = _find_mrz_lines(blocks)
-    fields: dict[str, ExtractedField] = {}
-    document_type = "generic"
+    spec = document or GENERIC
+    field_specs = spec.fields
+    notes = _document_notes(blocks, spec)
 
+    fields: dict[str, ExtractedField] = {}
+    layout = "labels"
+
+    # Only look for an MRZ on card types that carry one. Scanning for it on a
+    # PhilHealth card can only ever find a false positive.
+    mrz_lines = _find_mrz_lines(blocks) if spec.has_mrz else []
     if mrz_lines:
-        mrz_fields, document_type = _parse_mrz(mrz_lines)
-        fields.update(mrz_fields)
+        mrz_fields, layout = _parse_mrz(mrz_lines)
+        # The MRZ carries ICAO's field names; keep only those this type wants.
+        declared = {f.name for f in field_specs}
+        fields.update({k: v for k, v in mrz_fields.items() if k in declared})
 
     mrz_block_ids = {block.id for block, _ in mrz_lines}
     ocr_pool = [b for b in blocks if b.id not in mrz_block_ids]
+    vocabulary = spec.anchor_vocabulary()
 
-    for name, spec in FIELD_ANCHORS.items():
-        existing = fields.get(name)
+    # Cards that print no labels are read off their own value stack. Whatever
+    # it cannot fill still goes through label anchoring below — the older,
+    # labelled design of a card is usually still in circulation alongside the
+    # current one, and a card only has to match one of the two.
+    for name, resolved in _stacked_fields(ocr_pool, spec).items():
+        fields.setdefault(name, resolved)
+        if fields[name].value is None and resolved.value is not None:
+            fields[name] = resolved
+        if fields[name] is resolved and resolved.value is not None:
+            layout = "stacked"
+
+    for field_spec in field_specs:
+        existing = fields.get(field_spec.name)
         if existing is not None and existing.value is not None:
             continue
-        resolved = _extract_one(name, spec, ocr_pool)
-        # Keep an MRZ warning only if OCR did not do better.
+        if not field_spec.anchors:
+            # Nothing to anchor to. Keep what the stack said, including its
+            # warning, rather than replacing it with "no label found".
+            if existing is not None:
+                fields[field_spec.name] = existing
+            continue
+        resolved, judged = _extract_one(field_spec, ocr_pool, vocabulary)
         if resolved.value is None and existing is not None:
-            fields[name] = existing
+            # Both strategies failed, so keep the more useful warning. A
+            # validator that actually looked at a candidate says what is wrong
+            # with the value; "no label found" says only that nothing was tried,
+            # and an earlier strategy's complaint beats that.
+            fields[field_spec.name] = resolved if judged else existing
         else:
-            fields[name] = resolved
+            fields[field_spec.name] = resolved
 
-    return {name: fields[name] for name in FIELD_ANCHORS if name in fields}, document_type
+    return ExtractResult(
+        fields={f.name: fields[f.name] for f in field_specs if f.name in fields},
+        layout=layout,
+        notes=notes,
+    )
+
+
+def _document_notes(blocks: list[TextBlock], spec: DocumentSpec) -> list[str]:
+    """Warn — never reject — when the capture lacks the type's own wording.
+
+    A reviewer picking the wrong type is the failure this catches, and it is a
+    cheap check. It stays advisory because the opposite failure is more common:
+    OCR missing a stylised header on a card that is exactly what was declared.
+    """
+    if not spec.markers:
+        return []
+
+    haystack = "".join(_normalise(block.text) for block in blocks)
+    if not haystack:
+        return []
+
+    found = any(
+        float(fuzz.partial_ratio(_normalise(marker), haystack))
+        >= MARKER_MATCH_THRESHOLD
+        for marker in spec.markers
+    )
+    return [] if found else ["document_marker_missing"]
+
+
+# --- stacked layout (label-free cards) --------------------------------------
+
+
+@dataclass
+class _Line:
+    """One printed line: every block sitting at the same height, left to right."""
+
+    text: str
+    block_ids: list[str]
+    x: float
+    y: float
+    score: float
+
+
+def _stacked_fields(
+    blocks: list[TextBlock], spec: DocumentSpec
+) -> dict[str, ExtractedField]:
+    """Read a column of unlabelled values, anchored by one field's own format.
+
+    Returns only the fields this document places, and only what it could
+    resolve; the caller falls back to label anchoring for the rest.
+    """
+    if spec.anchor_field is None:
+        return {}
+
+    placed = [f for f in spec.fields if f.placement is not None]
+    if not placed:
+        return {}
+
+    anchor = _find_anchor(blocks, spec)
+    if anchor is None:
+        anchor_label = spec.field_map()[spec.anchor_field].label.lower()
+        return {
+            field.name: ExtractedField(
+                value=None,
+                confidence=0.0,
+                source="ocr",
+                warning=(
+                    f"no {anchor_label} was found on the card"
+                    if field.name == spec.anchor_field
+                    # The whole stack hangs off the anchor, so its absence is
+                    # the one fact worth reporting on every other field.
+                    else f"the {anchor_label} anchors every other value, and it "
+                    "could not be found"
+                ),
+            )
+            for field in placed
+        }
+
+    stack = _column_below(blocks, anchor)
+    resolved: dict[str, ExtractedField] = {}
+
+    for field in placed:
+        assert field.placement is not None  # filtered above
+        resolved[field.name] = _read_placed_field(field, field.placement, stack)
+
+    return resolved
+
+
+def _read_placed_field(
+    field: FieldSpec, placement: LinePlacement, stack: list[_Line]
+) -> ExtractedField:
+    line_index = placement.line
+
+    if line_index >= len(stack):
+        return ExtractedField(
+            value=None,
+            confidence=0.0,
+            source="ocr",
+            warning=f"the card has no line {line_index} under the member number",
+        )
+
+    chosen = stack[line_index:] if placement.to_end else [stack[line_index]]
+    text = " ".join(line.text for line in chosen)
+    block_ids = [bid for line in chosen for bid in line.block_ids]
+    score = min(line.score for line in chosen)
+
+    if placement.pattern is not None:
+        match = re.search(placement.pattern, text, re.IGNORECASE)
+        if match is None:
+            return ExtractedField(
+                value=None,
+                confidence=0.0,
+                source="ocr",
+                warning=f"{text!r} is not shaped like a {field.label.lower()}",
+                block_ids=block_ids,
+            )
+        text = match.group(1) if match.groups() else match.group(0)
+
+    result = VALIDATORS[field.validator](text)
+    if not result.ok:
+        return ExtractedField(
+            value=None,
+            confidence=0.0,
+            source="ocr",
+            warning=result.warning,
+            block_ids=block_ids,
+        )
+
+    return ExtractedField(
+        value=result.value,
+        # No label was matched, so there is no label confidence to fold in.
+        # Position in the stack is structural, not probabilistic.
+        confidence=round(min(score * result.confidence_factor, 0.99), 4),
+        source="ocr",
+        block_ids=block_ids,
+    )
+
+
+def _group_lines(blocks: list[TextBlock]) -> list[_Line]:
+    """Merge blocks sitting at the same height into one line, left to right.
+
+    OCR splits a printed line wherever the spacing widens, so "MAY 10, 2001 -
+    MALE" can arrive as two or three blocks. Reassembling them is what lets a
+    line be matched as the single string the card actually prints.
+    """
+    ordered = sorted(blocks, key=lambda b: (b.box.y, b.box.x))
+    groups: list[list[TextBlock]] = []
+
+    for block in ordered:
+        for group in groups:
+            if any(_vertical_overlap(other.box, block.box) >= _SAME_LINE_OVERLAP
+                   for other in group):
+                group.append(block)
+                break
+        else:
+            groups.append([block])
+
+    lines: list[_Line] = []
+    for group in groups:
+        group.sort(key=lambda b: b.box.x)
+        lines.append(
+            _Line(
+                text=" ".join(b.text for b in group),
+                block_ids=[b.id for b in group],
+                x=min(b.box.x for b in group),
+                y=min(b.box.y for b in group),
+                score=min(b.score for b in group),
+            )
+        )
+
+    lines.sort(key=lambda line: line.y)
+    return lines
+
+
+def _find_anchor(blocks: list[TextBlock], spec: DocumentSpec) -> TextBlock | None:
+    """The topmost block whose text passes the anchor field's own validator.
+
+    Matched on single blocks rather than assembled lines: the anchor has to be
+    located before there is any column to assemble lines within, and a value
+    with a format strict enough to anchor on is not one OCR tends to split.
+    """
+    anchor_spec = spec.field_map().get(spec.anchor_field or "")
+    if anchor_spec is None:
+        return None
+
+    validator = VALIDATORS[anchor_spec.validator]
+    matches = [b for b in blocks if validator(b.text).ok]
+    if not matches:
+        return None
+    return min(matches, key=lambda b: b.box.y)
+
+
+def _column_below(blocks: list[TextBlock], anchor: TextBlock) -> list[_Line]:
+    """The anchor line plus the lines under it sharing its left edge.
+
+    Filtering to the column *before* assembling lines is what stops an unrelated
+    block at the same height — a photo placeholder, a second column, a logo —
+    from being merged into a stack line and dragging its left edge out of the
+    column with it.
+
+    The left-edge test keeps a signature or a card footer out. Nothing above the
+    anchor is considered at all, which is what excludes the issuer header.
+    """
+    top = anchor.box.y - anchor.box.h * 0.5
+    below = [block for block in blocks if block.box.y >= top]
+
+    # Seeds are the blocks that start where the anchor starts — the left edge
+    # of the column.
+    seeds = [
+        block
+        for block in below
+        if abs(block.box.x - anchor.box.x) <= _STACK_LEFT_TOLERANCE
+    ]
+    chosen: dict[str, TextBlock] = {block.id: block for block in seeds}
+
+    # A printed line runs on rightward, and OCR splits it wherever the spacing
+    # widens, so a block sharing a seed's line and sitting to its right is the
+    # rest of that line. A block to a seed's *left* at the same height belongs
+    # to something else on the card — a photo panel, a signature — and stays out.
+    for block in below:
+        if block.id in chosen:
+            continue
+        for seed in seeds:
+            if (
+                _vertical_overlap(seed.box, block.box) >= _SAME_LINE_OVERLAP
+                and block.box.x >= seed.box.x
+                and block.box.x - (seed.box.x + seed.box.w)
+                <= _STACK_CONTINUATION_GAP
+            ):
+                chosen[block.id] = block
+                break
+
+    return _group_lines(list(chosen.values()))
 
 
 # --- label-anchored extraction ---------------------------------------------
 
 
 def _extract_one(
-    name: str, spec: dict[str, Any], blocks: list[TextBlock]
-) -> ExtractedField:
-    validator = VALIDATORS[spec["validator"]]
-    labels: list[str] = spec["labels"]
-    direction: str = spec.get("direction", "right_or_below")
+    spec: FieldSpec, blocks: list[TextBlock], vocabulary: set[str]
+) -> tuple[ExtractedField, bool]:
+    """Resolve one field by label anchoring.
+
+    Returns the field and whether any candidate was actually put to a validator.
+    That second value is what lets the caller choose between two failures: a
+    rejected candidate is a more useful complaint than "nothing was found".
+    """
+    validator = VALIDATORS[spec.validator]
+    labels = list(spec.anchors)
+    direction = spec.direction
 
     label_block, ratio, inline_text = _find_label_block(blocks, labels)
     if label_block is None:
-        return ExtractedField(
-            value=None,
-            confidence=0.0,
-            source="ocr",
-            warning=f"no label matching {labels[0]!r} found on the card",
+        return (
+            ExtractedField(
+                value=None,
+                confidence=0.0,
+                source="ocr",
+                warning=f"no label matching {labels[0]!r} found on the card",
+            ),
+            False,
         )
 
     label_confidence = ratio / 100.0
@@ -164,36 +416,47 @@ def _extract_one(
         result = validator(inline_text)
         attempts.append(result)
         if result.ok:
-            return ExtractedField(
-                value=result.value,
-                confidence=_confidence(label_confidence, label_block.score, result),
-                source="ocr",
-                block_ids=[label_block.id],
-                label_block_id=label_block.id,
+            return (
+                ExtractedField(
+                    value=result.value,
+                    confidence=_confidence(
+                        label_confidence, label_block.score, result
+                    ),
+                    source="ocr",
+                    block_ids=[label_block.id],
+                    label_block_id=label_block.id,
+                ),
+                True,
             )
 
-    for candidate in _candidates(label_block, blocks, direction, labels):
+    for candidate in _candidates(label_block, blocks, direction, vocabulary):
         result = validator(candidate.text)
         attempts.append(result)
         if result.ok:
-            return ExtractedField(
-                value=result.value,
-                confidence=_confidence(label_confidence, candidate.score, result),
-                source="ocr",
-                block_ids=[candidate.id],
-                label_block_id=label_block.id,
+            return (
+                ExtractedField(
+                    value=result.value,
+                    confidence=_confidence(label_confidence, candidate.score, result),
+                    source="ocr",
+                    block_ids=[candidate.id],
+                    label_block_id=label_block.id,
+                ),
+                True,
             )
 
     warning = next(
         (a.warning for a in attempts if a.warning),
         "no text found next to label",
     )
-    return ExtractedField(
-        value=None,
-        confidence=0.0,
-        source="ocr",
-        warning=warning,
-        label_block_id=label_block.id,
+    return (
+        ExtractedField(
+            value=None,
+            confidence=0.0,
+            source="ocr",
+            warning=warning,
+            label_block_id=label_block.id,
+        ),
+        bool(attempts),
     )
 
 
@@ -252,7 +515,7 @@ def _candidates(
     label_block: TextBlock,
     blocks: list[TextBlock],
     direction: str,
-    own_labels: list[str],
+    vocabulary: Iterable[str],
 ) -> list[TextBlock]:
     """Blocks to the right of the label, then below it, nearest first."""
     label_box = label_block.box
@@ -263,7 +526,7 @@ def _candidates(
         if block.id == label_block.id:
             continue
         # Another field's label is never this field's value.
-        if _is_any_label(block, own_labels):
+        if _is_any_label(block, vocabulary):
             continue
 
         box = block.box
@@ -291,19 +554,19 @@ def _candidates(
     return [block for _, block in ordered[:_MAX_CANDIDATES]]
 
 
-def _is_any_label(block: TextBlock, own_labels: Iterable[str]) -> bool:
-    """True when the block is a label for this or any other configured field."""
+def _is_any_label(block: TextBlock, vocabulary: Iterable[str]) -> bool:
+    """True when the block is a label for any field on this document type.
+
+    Scoped to the type on purpose: a licence's "licence no" is not a label on a
+    PhilHealth card, so it must not be excluded as a candidate value there.
+    """
     normalised = _normalise(block.text)
     if not normalised:
         return False
 
-    known = set(own_labels)
-    for spec in FIELD_ANCHORS.values():
-        known.update(spec["labels"])
-
     return any(
         float(fuzz.ratio(normalised, _normalise(label))) >= LABEL_MATCH_THRESHOLD
-        for label in known
+        for label in vocabulary
     )
 
 

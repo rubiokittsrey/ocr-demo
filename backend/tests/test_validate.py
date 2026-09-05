@@ -12,6 +12,7 @@ from app.validate import (
     validate_date,
     validate_id_number,
     validate_name,
+    validate_philhealth_pin,
     validate_sex,
 )
 
@@ -110,3 +111,27 @@ def test_mrz_dates_resolve_the_century_by_role():
 def test_invalid_mrz_date_returns_none():
     assert mrz_date_to_iso("991345", prefer_past=True) is None
     assert mrz_date_to_iso("ABCDEF", prefer_past=True) is None
+
+
+def test_philhealth_pin_is_canonicalised():
+    assert validate_philhealth_pin("12-345678901-2").value == "12-345678901-2"
+    assert validate_philhealth_pin("123456789012").value == "12-345678901-2"
+    assert validate_philhealth_pin("12 3456 78901 2").value == "12-345678901-2"
+
+
+def test_philhealth_pin_rejects_the_wrong_length():
+    """The whole point of a typed document: 11 digits is not a near miss."""
+    result = validate_philhealth_pin("12-3456789-1")
+    assert result.value is None
+    assert "12 digits" in result.warning
+
+
+def test_philhealth_pin_repairs_letters_ocr_confuses_for_digits():
+    result = validate_philhealth_pin("I2-34S678901-2")
+    assert result.value == "12-345678901-2"
+    # A repaired value is worth less than a clean read.
+    assert result.confidence_factor < 1.0
+
+
+def test_philhealth_pin_rejects_text_that_is_not_a_number():
+    assert validate_philhealth_pin("QUEZON CITY").value is None

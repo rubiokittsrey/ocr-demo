@@ -131,3 +131,69 @@ def test_cors_allows_the_vite_dev_origin(client):
     assert (
         response.headers["access-control-allow-origin"] == "http://localhost:5173"
     )
+
+
+def test_document_catalog_lists_the_types_and_their_fields(client):
+    response = client.get("/v1/document-types", headers=TOKEN)
+    assert response.status_code == 200
+
+    body = response.json()
+    by_id = {doc["id"]: doc for doc in body["document_types"]}
+    assert "philhealth" in by_id
+    assert body["default_id"] == "generic"
+
+    # The picker and the review form are both driven from this, so it has to
+    # carry field order and labels, not just names.
+    names = [f["name"] for f in by_id["philhealth"]["fields"]]
+    assert names[0] == "philhealth_pin"
+    assert by_id["philhealth"]["fields"][0]["label"] == "PhilHealth number (PIN)"
+
+
+def test_document_catalog_needs_the_service_token(client):
+    assert client.get("/v1/document-types").status_code == 401
+
+
+def test_scan_defaults_to_the_generic_type(client, sample):
+    response = client.post(
+        "/v1/scan", headers=TOKEN,
+        files={"file": ("good.jpg", sample("good.jpg"), "image/jpeg")},
+    )
+    assert response.json()["document_type"] == "generic"
+
+
+def test_scan_honours_the_declared_document_type(client, sample):
+    response = client.post(
+        "/v1/scan",
+        headers=TOKEN,
+        files={"file": ("good.jpg", sample("good.jpg"), "image/jpeg")},
+        data={"document_type": "philhealth"},
+    )
+    assert response.status_code == 200
+
+    body = response.json()
+    assert body["document_type"] == "philhealth"
+    assert body["document_label"] == "PhilHealth ID"
+    assert "surname" not in body["fields"]
+    assert "philhealth_pin" in body["fields"]
+
+
+def test_unknown_document_type_is_400_not_a_silent_fallback(client, sample):
+    response = client.post(
+        "/v1/scan",
+        headers=TOKEN,
+        files={"file": ("good.jpg", sample("good.jpg"), "image/jpeg")},
+        data={"document_type": "not-a-real-id"},
+    )
+    assert response.status_code == 400
+    assert "unknown document_type" in response.json()["detail"]
+
+
+def test_base64_endpoint_accepts_a_document_type(client, sample):
+    encoded = base64.b64encode(sample("good.jpg")).decode()
+    response = client.post(
+        "/v1/scan/base64",
+        headers=TOKEN,
+        json={"image": encoded, "document_type": "philhealth"},
+    )
+    assert response.status_code == 200
+    assert response.json()["document_type"] == "philhealth"

@@ -19,11 +19,18 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import Settings, get_settings
+from .documents import (
+    DEFAULT_DOCUMENT_ID,
+    DOCUMENTS,
+    DocumentSpec,
+    document_ids,
+    get_document,
+)
 from .engine import OcrEngine
 from .extract import extract_fields
 from .preprocess import (
@@ -33,7 +40,14 @@ from .preprocess import (
     measure_quality,
     normalise_size,
 )
-from .schemas import Base64ScanRequest, HealthResponse, ScanResponse
+from .schemas import (
+    Base64ScanRequest,
+    DocumentCatalog,
+    DocumentFieldInfo,
+    DocumentTypeInfo,
+    HealthResponse,
+    ScanResponse,
+)
 
 _engine: OcrEngine | None = None
 
@@ -88,7 +102,9 @@ def get_engine() -> OcrEngine:
     return _engine
 
 
-def _process(data: bytes, engine: OcrEngine, settings: Settings) -> ScanResponse:
+def _process(
+    data: bytes, document: DocumentSpec, engine: OcrEngine, settings: Settings
+) -> ScanResponse:
     """The whole pipeline as a plain sync function.
 
     Performs no I/O and knows nothing about HTTP, which is what makes it
@@ -111,35 +127,63 @@ def _process(data: bytes, engine: OcrEngine, settings: Settings) -> ScanResponse
     # client what to re-prompt for; a confident misread costs a reviewer's
     # attention and sometimes slips through.
     if not quality.passed:
-        return ScanResponse(status="rejected", quality=quality, timing_ms=timings)
+        return ScanResponse(
+            status="rejected",
+            quality=quality,
+            document_type=document.id,
+            document_label=document.label,
+            timing_ms=timings,
+        )
 
     started = time.perf_counter()
     blocks = engine.run(image)
     timings["ocr"] = round((time.perf_counter() - started) * 1000, 1)
 
     started = time.perf_counter()
-    fields, document_type = extract_fields(blocks)
+    extracted = extract_fields(blocks, document)
     timings["extract"] = round((time.perf_counter() - started) * 1000, 1)
 
     return ScanResponse(
         status="ok",
         quality=quality,
         blocks=blocks,
-        fields=fields,
-        document_type=document_type,
+        fields=extracted.fields,
+        document_type=document.id,
+        document_label=document.label,
+        layout=extracted.layout,
+        notes=extracted.notes,
         timing_ms=timings,
     )
 
 
-async def _run(data: bytes, settings: Settings) -> ScanResponse:
+def _resolve_document(document_type: str | None) -> DocumentSpec:
+    """Unknown types are a 400, not a silent fall back to generic.
+
+    A client that sends a stale id would otherwise get a plausible response
+    against the wrong field table, which is the failure mode this whole feature
+    exists to remove.
+    """
+    document = get_document(document_type)
+    if document is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"unknown document_type; expected one of {document_ids()}",
+        )
+    return document
+
+
+async def _run(
+    data: bytes, document_type: str | None, settings: Settings
+) -> ScanResponse:
     if not data:
         raise HTTPException(status_code=400, detail="empty upload")
     if len(data) > settings.max_upload_bytes:
         raise HTTPException(status_code=413, detail="image too large")
 
+    document = _resolve_document(document_type)
     engine = get_engine()
     try:
-        return await run_in_threadpool(_process, data, engine, settings)
+        return await run_in_threadpool(_process, data, document, engine, settings)
     except DecodeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -153,9 +197,10 @@ async def _run(data: bytes, settings: Settings) -> ScanResponse:
 async def scan(
     settings: Annotated[Settings, Depends(get_settings)],
     file: Annotated[UploadFile, File()],
+    document_type: Annotated[str, Form()] = DEFAULT_DOCUMENT_ID,
 ) -> ScanResponse:
     data = await file.read()  # I/O-bound, so it stays on the loop
-    return await _run(data, settings)
+    return await _run(data, document_type, settings)
 
 
 @app.post(
@@ -177,7 +222,38 @@ async def scan_base64(
     except (binascii.Error, ValueError) as exc:
         raise HTTPException(status_code=400, detail="image is not valid base64") from exc
 
-    return await _run(data, settings)
+    return await _run(data, payload.document_type, settings)
+
+
+@app.get(
+    "/v1/document-types",
+    response_model=DocumentCatalog,
+    dependencies=[Depends(require_service_token)],
+    summary="The ID types this service can read, and the fields each carries",
+)
+async def document_types() -> DocumentCatalog:
+    """Served, not duplicated client-side — see DocumentTypeInfo."""
+    return DocumentCatalog(
+        default_id=DEFAULT_DOCUMENT_ID,
+        document_types=[
+            DocumentTypeInfo(
+                id=doc.id,
+                label=doc.label,
+                description=doc.description,
+                guidance=doc.guidance,
+                fields=[
+                    DocumentFieldInfo(
+                        name=spec.name,
+                        label=spec.label,
+                        required=spec.required,
+                        hint=spec.hint,
+                    )
+                    for spec in doc.fields
+                ],
+            )
+            for doc in DOCUMENTS
+        ],
+    )
 
 
 @app.get("/healthz", response_model=HealthResponse, summary="Liveness")

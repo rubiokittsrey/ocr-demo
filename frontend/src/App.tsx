@@ -1,14 +1,30 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CaptureStep } from "./components/CaptureStep";
+import { DocumentStep } from "./components/DocumentStep";
 import { ReviewStep } from "./components/ReviewStep";
-import { isReady, scan as postScan, ScanError, type ScanResponse } from "./lib/api";
+import {
+  fetchDocumentTypes,
+  isReady,
+  scan as postScan,
+  ScanError,
+  type DocumentType,
+  type ScanResponse,
+} from "./lib/api";
 
-// Three states is a useState union, not a store.
+// Four states is a useState union, not a store. Every step past the first
+// carries the chosen document type, because nothing downstream is meaningful
+// without it — which is exactly why it is in the type rather than beside it.
 type State =
-  | { step: "capture"; notice: Notice | null }
-  | { step: "processing" }
-  | { step: "review"; scan: ScanResponse; imageUrl: string }
-  | { step: "confirmed"; values: Record<string, string> };
+  | { step: "select" }
+  | { step: "capture"; documentType: DocumentType; notice: Notice | null }
+  | { step: "processing"; documentType: DocumentType }
+  | {
+      step: "review";
+      documentType: DocumentType;
+      scan: ScanResponse;
+      imageUrl: string;
+    }
+  | { step: "confirmed"; documentType: DocumentType; values: Record<string, string> };
 
 interface Notice {
   tone: "warning" | "error";
@@ -32,22 +48,13 @@ function rejectionNotice(reasons: string[]): Notice {
   };
 }
 
-const FIELD_LABELS: Record<string, string> = {
-  surname: "Surname",
-  given_names: "Given names",
-  middle_name: "Middle name",
-  birthdate: "Date of birth",
-  sex: "Sex",
-  nationality: "Nationality",
-  id_number: "ID number",
-  expiry: "Date of expiry",
-  address: "Address",
-};
-
 export default function App() {
-  const [state, setState] = useState<State>({ step: "capture", notice: null });
+  const [state, setState] = useState<State>({ step: "select" });
+  const [documentTypes, setDocumentTypes] = useState<DocumentType[]>([]);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [serviceUp, setServiceUp] = useState<boolean | null>(null);
   const imageUrlRef = useRef<string | null>(null);
+  const [catalogAttempt, setCatalogAttempt] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -57,6 +64,24 @@ export default function App() {
     };
   }, [state.step]);
 
+  // The catalog is the source of truth for which types exist and which fields
+  // each carries, so it is loaded once and everything downstream reads it.
+  useEffect(() => {
+    const controller = new AbortController();
+    setCatalogError(null);
+    fetchDocumentTypes(controller.signal)
+      .then((catalog) => setDocumentTypes(catalog.document_types))
+      .catch((error) => {
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        setCatalogError(
+          error instanceof ScanError
+            ? error.message
+            : "The list of ID types could not be loaded.",
+        );
+      });
+    return () => controller.abort();
+  }, [catalogAttempt]);
+
   useEffect(
     () => () => {
       if (imageUrlRef.current) URL.revokeObjectURL(imageUrlRef.current);
@@ -64,34 +89,43 @@ export default function App() {
     [],
   );
 
-  function releaseImage() {
+  const releaseImage = useCallback(() => {
     if (imageUrlRef.current) {
       URL.revokeObjectURL(imageUrlRef.current);
       imageUrlRef.current = null;
     }
-  }
+  }, []);
 
-  async function handleCaptured(image: Blob, previewUrl: string) {
+  async function handleCaptured(
+    documentType: DocumentType,
+    image: Blob,
+    previewUrl: string,
+  ) {
     releaseImage();
     imageUrlRef.current = previewUrl;
-    setState({ step: "processing" });
+    setState({ step: "processing", documentType });
 
     try {
-      const result = await postScan(image);
+      const result = await postScan(image, documentType.id);
 
       if (result.status === "rejected") {
         // A rejected frame costs nothing and tells the client what to re-prompt
         // for, so go straight back to capture with the specific reason.
         releaseImage();
-        setState({ step: "capture", notice: rejectionNotice(result.quality.reasons) });
+        setState({
+          step: "capture",
+          documentType,
+          notice: rejectionNotice(result.quality.reasons),
+        });
         return;
       }
 
-      setState({ step: "review", scan: result, imageUrl: previewUrl });
+      setState({ step: "review", documentType, scan: result, imageUrl: previewUrl });
     } catch (error) {
       releaseImage();
       setState({
         step: "capture",
+        documentType,
         notice: {
           tone: "error",
           message:
@@ -103,11 +137,31 @@ export default function App() {
     }
   }
 
+  function changeDocumentType() {
+    releaseImage();
+    setState({ step: "select" });
+  }
+
+  const activeDocument = state.step === "select" ? null : state.documentType;
+
   return (
     <div className="app">
       <header className="app__bar">
         <h1 className="app__title">ID scanning prototype</h1>
         <p className="app__subtitle">Speeds up data entry. Does not replace it.</p>
+
+        {/* The chosen type stays visible for the whole run. A reviewer who
+            picked wrong should be able to see that without re-deriving it from
+            the fields on screen. */}
+        {activeDocument && (
+          <p className="app__document">
+            <span className="app__document-label">{activeDocument.label}</span>
+            <button className="app__change" type="button" onClick={changeDocumentType}>
+              change
+            </button>
+          </p>
+        )}
+
         <span
           className="app__status"
           data-state={serviceUp === false ? "down" : "up"}
@@ -121,14 +175,31 @@ export default function App() {
         </span>
       </header>
 
+      {state.step === "select" && (
+        <DocumentStep
+          documentTypes={documentTypes}
+          error={catalogError}
+          onRetry={() => setCatalogAttempt((n) => n + 1)}
+          onSelect={(documentType) =>
+            setState({ step: "capture", documentType, notice: null })
+          }
+        />
+      )}
+
       {state.step === "capture" && (
-        <CaptureStep notice={state.notice} onCaptured={handleCaptured} />
+        <CaptureStep
+          documentType={state.documentType}
+          notice={state.notice}
+          onCaptured={(image, previewUrl) =>
+            handleCaptured(state.documentType, image, previewUrl)
+          }
+        />
       )}
 
       {state.step === "processing" && (
         <section className="processing">
           <div>
-            <p>Reading the card…</p>
+            <p>Reading the {state.documentType.label}…</p>
             <div className="processing__bar" />
           </div>
         </section>
@@ -136,15 +207,16 @@ export default function App() {
 
       {state.step === "review" && (
         <ReviewStep
+          documentType={state.documentType}
           scan={state.scan}
           imageUrl={state.imageUrl}
           onConfirm={(values) => {
             releaseImage();
-            setState({ step: "confirmed", values });
+            setState({ step: "confirmed", documentType: state.documentType, values });
           }}
           onRetake={() => {
             releaseImage();
-            setState({ step: "capture", notice: null });
+            setState({ step: "capture", documentType: state.documentType, notice: null });
           }}
         />
       )}
@@ -159,24 +231,36 @@ export default function App() {
             </p>
 
             <div className="confirmed__list">
-              {Object.entries(state.values).map(([name, value]) => (
-                <div className="confirmed__row" key={name}>
-                  <span className="confirmed__key">
-                    {FIELD_LABELS[name] ?? name.replace(/_/g, " ")}
-                  </span>
-                  <span className="confirmed__value" data-empty={value === ""}>
-                    {value === "" ? "not provided" : value}
-                  </span>
-                </div>
-              ))}
+              {state.documentType.fields.map((field) => {
+                const value = state.values[field.name] ?? "";
+                return (
+                  <div className="confirmed__row" key={field.name}>
+                    <span className="confirmed__key">{field.label}</span>
+                    <span className="confirmed__value" data-empty={value === ""}>
+                      {value === "" ? "not provided" : value}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
 
-            <button
-              className="button button--primary"
-              onClick={() => setState({ step: "capture", notice: null })}
-            >
-              Scan another
-            </button>
+            <div className="confirmed__actions">
+              <button
+                className="button button--primary"
+                onClick={() =>
+                  setState({ step: "capture", documentType: state.documentType, notice: null })
+                }
+              >
+                Scan another {state.documentType.label}
+              </button>
+              <button
+                className="button button--quiet"
+                type="button"
+                onClick={changeDocumentType}
+              >
+                Scan a different ID type
+              </button>
+            </div>
           </div>
         </section>
       )}

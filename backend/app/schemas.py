@@ -80,16 +80,60 @@ class ScanResponse(BaseModel):
     # what makes a missed extraction debuggable.
     blocks: list[TextBlock] = Field(default_factory=list)
     fields: dict[str, ExtractedField] = Field(default_factory=dict)
-    document_type: str | None = Field(
-        default=None, description="mrz_td1 / mrz_td3 / generic, when determined"
+    document_type: str = Field(
+        description="The type the reviewer declared before capturing"
+    )
+    document_label: str = Field(description="Human name for that type")
+    layout: str | None = Field(
+        default=None,
+        description="How the values were read: mrz_td1 / mrz_td3 / labels",
+    )
+    notes: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Machine-readable observations about the document as a whole, e.g. "
+            "document_marker_missing. Advisory — never a rejection."
+        ),
     )
     timing_ms: dict[str, float] = Field(default_factory=dict)
+
+
+class DocumentFieldInfo(BaseModel):
+    """One field on one document type, as the review form needs to render it."""
+
+    name: str
+    label: str
+    required: bool = True
+    hint: str | None = None
+
+
+class DocumentTypeInfo(BaseModel):
+    """A document type as the picker needs to offer it.
+
+    The catalog is served rather than duplicated in the frontend: field names,
+    labels, and order have to agree with what extraction actually returns, and
+    two hand-maintained copies of that list will not stay in agreement.
+    """
+
+    id: str
+    label: str
+    description: str
+    guidance: str | None = None
+    fields: list[DocumentFieldInfo]
+
+
+class DocumentCatalog(BaseModel):
+    document_types: list[DocumentTypeInfo]
+    default_id: str
 
 
 class Base64ScanRequest(BaseModel):
     """Convenience path for canvas toDataURL() output."""
 
     image: str = Field(description="Raw base64, or a full data: URL")
+    document_type: str | None = Field(
+        default=None, description="Type id from /v1/document-types"
+    )
 
 
 class HealthResponse(BaseModel):

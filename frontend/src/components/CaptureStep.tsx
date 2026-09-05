@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
+import type { DocumentType } from "../lib/api";
 import { fileToJpeg, startCamera, videoFrameToJpeg } from "../lib/capture";
 
 interface Props {
+  documentType: DocumentType;
   notice: { tone: "warning" | "error"; message: string } | null;
   onCaptured: (image: Blob, previewUrl: string) => void;
 }
 
-export function CaptureStep({ notice, onCaptured }: Props) {
+export function CaptureStep({ documentType, notice, onCaptured }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const stopRef = useRef<(() => void) | null>(null);
   const [live, setLive] = useState(false);
@@ -69,6 +71,10 @@ export function CaptureStep({ notice, onCaptured }: Props) {
 
   return (
     <section className="capture">
+      <p className="capture__target">
+        Capturing a <strong>{documentType.label}</strong>
+      </p>
+
       {notice && (
         <p className="notice" data-tone={notice.tone} role="status">
           {notice.message}
@@ -94,6 +100,15 @@ export function CaptureStep({ notice, onCaptured }: Props) {
           <p className="capture__idle">
             Place the ID on a flat, evenly lit surface. Fill the frame with the card
             and keep it square to the camera.
+            {/* Per-type framing advice: which part of this card has to be legible
+                is not the same question for every ID. */}
+            {documentType.guidance && (
+              <>
+                <br />
+                <br />
+                {documentType.guidance}
+              </>
+            )}
           </p>
         )}
       </div>

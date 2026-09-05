@@ -96,6 +96,34 @@ body {
   color: #8a95a1;
 }
 
+.app__document {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  font-size: 13px;
+}
+
+.app__document-label {
+  color: var(--ink-invert);
+  font-weight: 600;
+}
+
+.app__change {
+  font: inherit;
+  font-size: 12px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #8a95a1;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.app__change:hover {
+  color: var(--ink-invert);
+}
+
 .app__status {
   margin-left: auto;
   font-family: var(--mono);
@@ -107,7 +135,111 @@ body {
   color: var(--flag);
 }
 
+/* --- document picker ---------------------------------------------------- */
+
+.picker {
+  flex: 1;
+  display: flex;
+  justify-content: center;
+  padding: 40px 20px;
+  color: var(--ink-invert);
+}
+
+.picker__inner {
+  width: 100%;
+  max-width: 720px;
+}
+
+.picker__heading {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.picker__lede {
+  margin: 0 0 24px;
+  font-size: 14px;
+  color: #8a95a1;
+  max-width: 58ch;
+}
+
+.picker__loading {
+  font-size: 14px;
+  color: #8a95a1;
+}
+
+.picker__list {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+
+/* A full-width target, not a radio in a list: the choice is the whole step. */
+.doc-card {
+  display: block;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  padding: 14px 16px;
+  border: 1px solid var(--line-dark);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  color: var(--ink-invert);
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.doc-card:hover {
+  border-color: #3d4954;
+  background: #202832;
+}
+
+.doc-card__label {
+  display: block;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.doc-card__description {
+  display: block;
+  margin-top: 2px;
+  font-size: 13px;
+  color: #8a95a1;
+}
+
+/* The fields this type will ask the reviewer to check, named up front. */
+.doc-card__fields {
+  display: block;
+  margin-top: 10px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #6f7b88;
+  line-height: 1.6;
+}
+
+.notice__action {
+  font: inherit;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 /* --- capture ----------------------------------------------------------- */
+
+.capture__target {
+  margin: 0;
+  font-size: 13px;
+  color: #8a95a1;
+}
+
+.capture__target strong {
+  color: var(--ink-invert);
+}
 
 .capture {
   flex: 1;
@@ -182,6 +314,16 @@ body {
   background: rgba(199, 122, 43, 0.12);
   color: #f0d5b4;
   font-size: 14px;
+}
+
+/* The notice above lives on the dark capture surface; on the light review
+   panel it needs the opposite contrast. */
+.notice--inline {
+  max-width: none;
+  margin: 0 0 16px;
+  background: var(--flag-wash);
+  color: #8a5217;
+  font-size: 13px;
 }
 
 .notice[data-tone="error"] {
@@ -437,6 +579,11 @@ body {
   border: 1px solid rgba(199, 122, 43, 0.4);
 }
 
+.field__badge[data-tone="quiet"] {
+  color: var(--ink-soft);
+  background: var(--panel-sunk);
+}
+
 .field__input {
   width: 100%;
   font-family: var(--mono);
@@ -462,7 +609,119 @@ body {
   color: #8a5217;
 }
 
+/* --- raw text ----------------------------------------------------------- */
+
+.raw {
+  margin-top: 24px;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+
+.raw__summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-soft);
+  list-style-position: outside;
+}
+
+.raw__summary:hover {
+  color: var(--ink);
+}
+
+.raw__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.raw__lede {
+  flex: 1;
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.raw__copy {
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--ink-soft);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.raw__copy:hover {
+  color: var(--ink);
+  border-color: var(--ink-soft);
+}
+
+/* Capped and scrolled: a real capture returns thirty-odd regions, and the
+   confirm button must stay reachable without a long scroll past them. */
+.raw__list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--panel-sunk);
+}
+
+.raw__row {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.raw__row:last-child {
+  border-bottom: 0;
+}
+
+.raw__row[data-active="true"] {
+  background: var(--ok-wash);
+}
+
+.raw__text {
+  flex: 1;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink);
+  word-break: break-all;
+}
+
+.raw__meta {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+
+.raw__used {
+  color: var(--ok);
+}
+
+.raw__empty {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: #8a5217;
+}
+
 /* --- confirmed --------------------------------------------------------- */
+
+.confirmed__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 24px;
+}
 
 .confirmed {
   flex: 1;

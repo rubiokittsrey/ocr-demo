@@ -26,6 +26,9 @@ _DATE_FORMATS = (
     "%b %d %Y",
     "%d %B %Y",
     "%B %d %Y",
+    # Cards that spell the month usually punctuate it: "MAY 10, 2001".
+    "%b %d, %Y",
+    "%B %d, %Y",
     "%d/%m/%y",
 )
 
@@ -83,6 +86,14 @@ def validate_date(text: str, *, allow_future: bool = True) -> ValidationResult:
 
     # Cards print dates in many separators; normalise before format matching.
     candidate = cleaned.replace("–", "-").replace("—", "-")
+
+    # PP-OCR drops spaces inside wide-set or bold text often enough to matter,
+    # so "MAY 10, 2001" arrives as "MAY10,2001". Restoring the letter/digit and
+    # post-comma boundaries is reversing a known recogniser behaviour, not
+    # guessing at content: no character is added, removed, or reordered.
+    candidate = re.sub(r"(?<=[A-Za-z])(?=\d)", " ", candidate)
+    candidate = re.sub(r"(?<=\d)(?=[A-Za-z])", " ", candidate)
+    candidate = re.sub(r",(?=\S)", ", ", candidate)
 
     parsed: date | None = None
     for fmt in _DATE_FORMATS:
@@ -150,6 +161,37 @@ def validate_id_number(text: str) -> ValidationResult:
     return ValidationResult(value=cleaned.upper(), confidence_factor=factor)
 
 
+def validate_philhealth_pin(text: str) -> ValidationResult:
+    """The PhilHealth PIN is exactly twelve digits, printed NN-NNNNNNNNN-N.
+
+    Knowing the document type is what makes this validator usable at all: a
+    generic `id_number` accepts anything 6–24 characters, so it cannot tell a
+    misread PIN from a good one. Twelve digits either are there or are not.
+
+    Returns the canonical hyphenated form regardless of how the card grouped it,
+    so two scans of the same card produce the same string.
+    """
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", text)
+    if not cleaned:
+        return _fail("no text found next to label")
+
+    factor = 1.0
+    if not cleaned.isdigit():
+        repaired = cleaned.translate(_DIGIT_FIXUPS)
+        if not repaired.isdigit():
+            return _fail("matched text is not a 12-digit PhilHealth number")
+        # A repaired value is worth slightly less: the reviewer should look.
+        cleaned, factor = repaired, 0.9
+
+    if len(cleaned) != 12:
+        return _fail(
+            f"PhilHealth numbers are 12 digits; this has {len(cleaned)}"
+        )
+
+    formatted = f"{cleaned[0:2]}-{cleaned[2:11]}-{cleaned[11]}"
+    return ValidationResult(value=formatted, confidence_factor=factor)
+
+
 def validate_sex(text: str) -> ValidationResult:
     cleaned = re.sub(r"[^A-Za-z]", "", text).upper()
     if cleaned.startswith("M"):
@@ -174,6 +216,7 @@ VALIDATORS: dict[str, Callable[[str], ValidationResult]] = {
     "birthdate": validate_birthdate,
     "expiry": validate_expiry,
     "id_number": validate_id_number,
+    "philhealth_pin": validate_philhealth_pin,
     "sex": validate_sex,
     "text": validate_free_text,
 }

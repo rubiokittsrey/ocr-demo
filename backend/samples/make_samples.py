@@ -108,6 +108,60 @@ def build_good() -> Image.Image:
     return card
 
 
+def build_philhealth() -> Image.Image:
+    """A PhilHealth member card, laid out the way the printed one is.
+
+    Critically: it prints no field labels. The values are a bare column under
+    the member number, which is what the stacked strategy exists to read. The
+    date and sex share one line; the address wraps onto a second.
+    """
+    card = Image.new("RGB", (CARD_W, CARD_H), (126, 196, 62))
+    draw = ImageDraw.Draw(card)
+    for y in range(0, CARD_H, 14):
+        draw.line([(0, y), (CARD_W, y)], fill=(120, 189, 58), width=1)
+
+    draw.text(
+        (170, 60), "REPUBLIC OF THE PHILIPPINES", font=_font("sans_bold", 40),
+        fill=(20, 30, 20),
+    )
+    draw.text(
+        (170, 112), "Philippine Health Insurance Corporation",
+        font=_font("sans", 32), fill=(24, 36, 24),
+    )
+    draw.text((1180, 60), "PhilHealth", font=_font("sans_bold", 48), fill=(20, 30, 20))
+
+    draw.rectangle([100, 300, 570, 790], fill=(240, 242, 244))
+    draw.text((280, 520), "PHOTO", font=_font("sans", 34), fill=(140, 150, 160))
+    draw.text((260, 920), "Signature", font=_font("sans", 30), fill=(60, 80, 60))
+
+    # The value stack. No labels anywhere — this is the point of the sample.
+    stack_x = 650
+    draw.text(
+        (stack_x, 310), "18-201579227-3", font=_font("sans_bold", 62),
+        fill=(16, 24, 16),
+    )
+    for offset, line in enumerate(
+        (
+            "RUBIO, KITTS REY MATABARAN",
+            "MAY 10, 2001 - MALE",
+            "PUROK 3, LOWER LIBAS, TAGANA-AN, SURIGAO",
+            "DEL NORTE - 8403",
+        )
+    ):
+        weight = "sans_bold" if offset == 0 else "sans"
+        draw.text(
+            (stack_x, 400 + offset * 52), line, font=_font(weight, 38),
+            fill=(16, 24, 16),
+        )
+
+    # A QR-ish block, so the layout carries the same non-text region the real
+    # card does and the stack has something below it to not be confused by.
+    draw.rectangle([stack_x, 630, stack_x + 290, 920], fill=(16, 24, 16))
+    draw.rectangle([stack_x + 30, 660, stack_x + 260, 890], fill=(126, 196, 62))
+
+    return card
+
+
 def _td3_lines() -> tuple[str, str]:
     """A TD3 passport MRZ with every check digit computed correctly."""
     line1 = "P<PHLDELA<CRUZ<<JUAN<ANTONIO<<<<<<<<<<<<<<<<".ljust(44, "<")
@@ -185,6 +239,7 @@ def main() -> None:
     rotated.save(HERE / "rotated.jpg", quality=92, exif=exif)
 
     build_mrz().save(HERE / "mrz.jpg", quality=95)
+    build_philhealth().save(HERE / "philhealth.jpg", quality=92)
 
     for path in sorted(HERE.glob("*.jpg")):
         print(f"{path.name:14} {path.stat().st_size // 1024:>5} KiB")

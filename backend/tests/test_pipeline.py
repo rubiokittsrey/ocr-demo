@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from PIL import Image, ImageOps
 
+from app.documents import GENERIC, PHILHEALTH
 from app.main import _process
 from app.preprocess import (
     DecodeError,
@@ -21,7 +22,7 @@ from app.preprocess import (
 
 
 def test_good_capture_passes_and_extracts(engine, settings, sample):
-    result = _process(sample("good.jpg"), engine, settings)
+    result = _process(sample("good.jpg"), GENERIC, engine, settings)
 
     assert result.status == "ok"
     assert result.quality.passed
@@ -36,7 +37,7 @@ def test_good_capture_passes_and_extracts(engine, settings, sample):
 
 
 def test_blurry_capture_is_rejected_before_ocr(engine, settings, sample):
-    result = _process(sample("blurry.jpg"), engine, settings)
+    result = _process(sample("blurry.jpg"), GENERIC, engine, settings)
 
     assert result.status == "rejected"
     assert result.quality.reasons == ["image_too_blurry"]
@@ -46,7 +47,7 @@ def test_blurry_capture_is_rejected_before_ocr(engine, settings, sample):
 
 
 def test_glare_capture_is_rejected(engine, settings, sample):
-    result = _process(sample("glare.jpg"), engine, settings)
+    result = _process(sample("glare.jpg"), GENERIC, engine, settings)
 
     assert result.status == "rejected"
     assert "too_much_glare" in result.quality.reasons
@@ -54,8 +55,8 @@ def test_glare_capture_is_rejected(engine, settings, sample):
 
 def test_exif_rotated_capture_extracts_correctly(engine, settings, sample):
     """An iPhone photo stored sideways must read the same as an upright one."""
-    upright = _process(sample("good.jpg"), engine, settings)
-    rotated = _process(sample("rotated.jpg"), engine, settings)
+    upright = _process(sample("good.jpg"), GENERIC, engine, settings)
+    rotated = _process(sample("rotated.jpg"), GENERIC, engine, settings)
 
     assert rotated.status == "ok"
     assert rotated.quality.width == upright.quality.width
@@ -65,10 +66,12 @@ def test_exif_rotated_capture_extracts_correctly(engine, settings, sample):
 
 
 def test_mrz_capture_is_parsed_as_td3(engine, settings, sample):
-    result = _process(sample("mrz.jpg"), engine, settings)
+    result = _process(sample("mrz.jpg"), GENERIC, engine, settings)
 
     assert result.status == "ok"
-    assert result.document_type == "mrz_td3"
+    # The reviewer declared the type; `layout` is how the values were read.
+    assert result.document_type == "generic"
+    assert result.layout == "mrz_td3"
 
     fields = result.fields
     assert fields["surname"].source == "mrz"
@@ -78,8 +81,71 @@ def test_mrz_capture_is_parsed_as_td3(engine, settings, sample):
     assert fields["nationality"].value == "PHL"
 
 
+def test_declared_type_bounds_the_fields_that_come_back(engine, settings, sample):
+    """The response carries the declared type's fields, and no others."""
+    result = _process(sample("good.jpg"), PHILHEALTH, engine, settings)
+
+    assert result.status == "ok"
+    assert result.document_type == "philhealth"
+    assert list(result.fields) == [f.name for f in PHILHEALTH.fields]
+    # The generic card's own fields are absent even though they are on the image.
+    assert "surname" not in result.fields
+    assert "expiry" not in result.fields
+
+
+def test_marker_check_flags_a_card_that_is_not_the_declared_type(
+    engine, settings, sample
+):
+    """good.jpg is a generic card, so it carries no PhilHealth wording."""
+    result = _process(sample("good.jpg"), PHILHEALTH, engine, settings)
+
+    assert "document_marker_missing" in result.notes
+    # Advisory only — the scan still succeeded and is still reviewable.
+    assert result.status == "ok"
+
+
+def test_mrz_is_not_hunted_for_on_a_type_that_has_none(engine, settings, sample):
+    result = _process(sample("mrz.jpg"), PHILHEALTH, engine, settings)
+
+    assert result.layout == "labels"
+    assert all(field.source != "mrz" for field in result.fields.values())
+
+
+def test_philhealth_capture_reads_its_own_fields(engine, settings, sample):
+    result = _process(sample("philhealth.jpg"), PHILHEALTH, engine, settings)
+
+    assert result.status == "ok"
+    assert result.document_type == "philhealth"
+    # The card carries its own wording, so nothing is flagged about the type.
+    assert result.notes == []
+    # It prints no labels at all, so this is the stacked strategy's work.
+    assert result.layout == "stacked"
+
+    fields = result.fields
+    assert fields["philhealth_pin"].value == "18-201579227-3"
+    assert fields["birthdate"].value == "2001-05-10"
+    assert fields["sex"].value == "M"
+    # The address wraps onto a second line and both are kept.
+    assert "SURIGAO" in fields["address"].value
+    assert "8403" in fields["address"].value
+
+
+def test_philhealth_card_read_as_generic_finds_almost_nothing(
+    engine, settings, sample
+):
+    """Why the type is declared: the generic table does not fit this card.
+
+    None of the generic name anchors are printed on it, and its twelve-digit
+    PIN is not behind any label the generic table knows.
+    """
+    result = _process(sample("philhealth.jpg"), GENERIC, engine, settings)
+
+    assert result.fields["surname"].value is None
+    assert result.fields["given_names"].value is None
+
+
 def test_all_coordinates_are_normalised(engine, settings, sample):
-    result = _process(sample("good.jpg"), engine, settings)
+    result = _process(sample("good.jpg"), GENERIC, engine, settings)
 
     for block in result.blocks:
         box = block.box
@@ -94,7 +160,7 @@ def test_all_coordinates_are_normalised(engine, settings, sample):
 
 
 def test_block_ids_are_unique_and_referenced_by_fields(engine, settings, sample):
-    result = _process(sample("good.jpg"), engine, settings)
+    result = _process(sample("good.jpg"), GENERIC, engine, settings)
 
     ids = [b.id for b in result.blocks]
     assert len(ids) == len(set(ids))
@@ -108,7 +174,7 @@ def test_block_ids_are_unique_and_referenced_by_fields(engine, settings, sample)
 
 
 def test_blocks_are_in_reading_order(engine, settings, sample):
-    result = _process(sample("good.jpg"), engine, settings)
+    result = _process(sample("good.jpg"), GENERIC, engine, settings)
     texts = [b.text for b in result.blocks]
     assert texts.index("Surname") < texts.index("Address")
 
