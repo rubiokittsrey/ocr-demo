@@ -239,6 +239,18 @@ body {
 
 .capture__target strong {
   color: var(--ink-invert);
+  text-transform: capitalize;
+}
+
+/* Two captures need a sense of place: which one this is, and that another
+   follows. */
+.capture__progress {
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-family: var(--mono);
+  font-size: 11px;
+  background: rgba(255, 255, 255, 0.09);
 }
 
 .capture {
@@ -330,6 +342,20 @@ body {
   border-color: #a8534b;
   background: rgba(168, 83, 75, 0.14);
   color: #f2cfcb;
+}
+
+/* Not everything worth saying is a warning. A note that explains where a value
+   came from is coloured like a validated field, so the amber ones keep meaning
+   "look at this". */
+.notice[data-tone="info"] {
+  border-color: var(--ok);
+  background: rgba(63, 122, 109, 0.14);
+  color: #cfe3de;
+}
+
+.notice--inline[data-tone="info"] {
+  background: var(--ok-wash);
+  color: #2c574d;
 }
 
 /* --- buttons ----------------------------------------------------------- */
@@ -516,6 +542,21 @@ body {
   color: #8a95a1;
 }
 
+/* Names the capture underneath it, so two photographs of one card are never
+   ambiguous — shown only when there are in fact two. */
+.evidence__side {
+  margin: 18px 0 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #8a95a1;
+}
+
+.evidence__side:first-child {
+  margin-top: 0;
+}
+
 .block {
   fill: transparent;
   stroke: rgba(120, 190, 230, 0.45);
@@ -577,6 +618,16 @@ body {
   color: #8a5217;
   background: var(--flag-wash);
   border: 1px solid rgba(199, 122, 43, 0.4);
+}
+
+/* Which photograph this field was read from. */
+.field__side {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  color: var(--ink-soft);
+  background: var(--panel-sunk);
 }
 
 .field__badge[data-tone="quiet"] {

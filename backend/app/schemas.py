@@ -11,6 +11,9 @@ from pydantic import BaseModel, Field
 
 FieldSource = Literal["ocr", "mrz", "barcode"]
 ScanStatus = Literal["ok", "rejected"]
+# Which capture a field came from. A card with a back is two photographs,
+# and a reviewer checking a value needs to be shown the right one.
+Side = Literal["front", "back"]
 
 
 class Box(BaseModel):
@@ -71,14 +74,31 @@ class ExtractedField(BaseModel):
     label_block_id: str | None = Field(
         default=None, description="The anchor label block, when one was matched"
     )
+    side: Side = Field(
+        default="front",
+        description="Which capture this was read from; block_ids index that side",
+    )
 
 
 class ScanResponse(BaseModel):
     status: ScanStatus
     quality: Quality
+    back_quality: Quality | None = Field(
+        default=None,
+        description=(
+            "Quality of the back capture, when one was sent. A back that fails "
+            "its gates does not reject the scan — the front is the identity — "
+            "it comes back with a back_image_rejected note instead."
+        ),
+    )
     # Kept alongside `fields`: the frontend needs it for the overlay, and it is
     # what makes a missed extraction debuggable.
     blocks: list[TextBlock] = Field(default_factory=list)
+    back_blocks: list[TextBlock] = Field(
+        default_factory=list,
+        description="Blocks from the back capture. Ids are prefixed so the two "
+        "sides can share one field map without colliding.",
+    )
     fields: dict[str, ExtractedField] = Field(default_factory=dict)
     document_type: str = Field(
         description="The type the reviewer declared before capturing"
@@ -105,6 +125,7 @@ class DocumentFieldInfo(BaseModel):
     label: str
     required: bool = True
     hint: str | None = None
+    side: Side = "front"
 
 
 class DocumentTypeInfo(BaseModel):
@@ -119,6 +140,16 @@ class DocumentTypeInfo(BaseModel):
     label: str
     description: str
     guidance: str | None = None
+    # Whether this type is captured twice. The client asks for a second frame
+    # only for types that declare one, so nothing else needs to know which.
+    has_back: bool = False
+    back_guidance: str | None = None
+    back_caption: str | None = Field(
+        default=None,
+        description=(
+            "Shown under the second capture: how much of that face is read"
+        ),
+    )
     fields: list[DocumentFieldInfo]
 
 
@@ -131,6 +162,11 @@ class Base64ScanRequest(BaseModel):
     """Convenience path for canvas toDataURL() output."""
 
     image: str = Field(description="Raw base64, or a full data: URL")
+    image_back: str | None = Field(
+        default=None,
+        description="The back of the card, for types whose catalog entry says "
+        "has_back. Optional: a card can always be scanned front-only.",
+    )
     document_type: str | None = Field(
         default=None, description="Type id from /v1/document-types"
     )

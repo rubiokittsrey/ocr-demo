@@ -143,10 +143,118 @@ def test_document_catalog_lists_the_types_and_their_fields(client):
     assert body["default_id"] == "generic"
 
     # The picker and the review form are both driven from this, so it has to
-    # carry field order and labels, not just names.
+    # carry field order and labels, not just names. The order is the canonical
+    # one, limited to what this card carries: it prints one name line, no
+    # nationality and no height, and its PIN fills no canonical slot, so the
+    # PIN follows the block rather than leading it.
     names = [f["name"] for f in by_id["philhealth"]["fields"]]
-    assert names[0] == "philhealth_pin"
-    assert by_id["philhealth"]["fields"][0]["label"] == "PhilHealth number (PIN)"
+    assert names == ["full_name", "address", "birthdate", "sex", "philhealth_pin"]
+    by_name = {f["name"]: f for f in by_id["philhealth"]["fields"]}
+    assert by_name["philhealth_pin"]["label"] == "PhilHealth number (PIN)"
+
+
+def test_document_catalog_carries_the_licence_and_its_field_order(client):
+    body = client.get("/v1/document-types", headers=TOKEN).json()
+    licence = {doc["id"]: doc for doc in body["document_types"]}["drivers_license"]
+
+    assert licence["label"] == "Driver's License"
+    names = [f["name"] for f in licence["fields"]]
+    # The canonical order. This is the fullest of the types: the only one that
+    # fills every slot but place of birth and the name parts.
+    assert names[:11] == [
+        "full_name",
+        "address",
+        "birthdate",
+        "sex",
+        "nationality",
+        "height_cm",
+        "weight_kg",
+        "blood_type",
+        "emergency_name",
+        "emergency_address",
+        "emergency_phone",
+    ]
+    # Then what the card carries that the canonical order has no slot for, in
+    # the order the card prints it.
+    assert names[11] == "license_no"
+    assert "dl_codes" in names
+    # Weight and height are blank on plenty of genuine cards.
+    optional = {f["name"] for f in licence["fields"] if not f["required"]}
+    assert {"weight_kg", "height_cm", "address"} <= optional
+
+
+def test_catalog_says_which_types_are_captured_twice(client):
+    body = client.get("/v1/document-types", headers=TOKEN).json()
+    by_id = {doc["id"]: doc for doc in body["document_types"]}
+
+    licence = by_id["drivers_license"]
+    assert licence["has_back"] is True
+    assert licence["back_guidance"]
+    # The canonical order interleaves the two faces — the emergency contact is
+    # printed on the back but belongs in the middle of the record — so a field
+    # says which capture it came from rather than being grouped by it.
+    sides = {f["name"]: f["side"] for f in licence["fields"]}
+    assert sides["full_name"] == "front"
+    assert sides["emergency_phone"] == "back"
+    assert sides["serial_number"] == "back"
+
+    # A front-only type says so, and every field on it is a front field.
+    assert by_id["philhealth"]["has_back"] is False
+    assert {f["side"] for f in by_id["philhealth"]["fields"]} == {"front"}
+
+
+def test_scan_accepts_both_faces_in_one_request(client, sample):
+    response = client.post(
+        "/v1/scan",
+        headers=TOKEN,
+        files={
+            "file": ("front.jpg", sample("drivers_license.jpg"), "image/jpeg"),
+            "file_back": (
+                "back.jpg",
+                sample("drivers_license_back.jpg"),
+                "image/jpeg",
+            ),
+        },
+        data={"document_type": "drivers_license"},
+    )
+    assert response.status_code == 200
+
+    body = response.json()
+    assert body["fields"]["serial_number"]["value"] == "512340987"
+    assert body["fields"]["serial_number"]["side"] == "back"
+    assert body["back_blocks"]
+    assert body["back_quality"]["passed"] is True
+
+
+def test_a_back_sent_for_a_front_only_type_is_400_not_ignored(client, sample):
+    """Silently dropping it would hide a client sending the wrong thing."""
+    response = client.post(
+        "/v1/scan",
+        headers=TOKEN,
+        files={
+            "file": ("front.jpg", sample("philhealth.jpg"), "image/jpeg"),
+            "file_back": ("back.jpg", sample("good.jpg"), "image/jpeg"),
+        },
+        data={"document_type": "philhealth"},
+    )
+    assert response.status_code == 400
+    assert "front-only" in response.json()["detail"]
+
+
+def test_base64_endpoint_accepts_a_back(client, sample):
+    response = client.post(
+        "/v1/scan/base64",
+        headers=TOKEN,
+        json={
+            "image": base64.b64encode(sample("drivers_license.jpg")).decode(),
+            "image_back": base64.b64encode(
+                sample("drivers_license_back.jpg")
+            ).decode(),
+            "document_type": "drivers_license",
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["fields"]["serial_number"]["value"] == "512340987"
 
 
 def test_document_catalog_needs_the_service_token(client):
@@ -197,3 +305,56 @@ def test_base64_endpoint_accepts_a_document_type(client, sample):
     )
     assert response.status_code == 200
     assert response.json()["document_type"] == "philhealth"
+
+
+def test_document_catalog_carries_the_national_id(client):
+    body = client.get("/v1/document-types", headers=TOKEN).json()
+    philsys = {doc["id"]: doc for doc in body["document_types"]}["philsys"]
+
+    assert philsys["label"] == "Philippine National ID"
+    assert philsys["has_back"] is True
+    # The canonical order. This is the one type that prints the name in parts,
+    # so it is the one where the first four slots are all filled.
+    names = [f["name"] for f in philsys["fields"]]
+    assert names[:9] == [
+        "given_names",
+        "middle_name",
+        "last_name",
+        "suffix",
+        "address",
+        "place_of_birth",
+        "birthdate",
+        "sex",
+        "blood_type",
+    ]
+    # The card number, the issue date and the marital status have no canonical
+    # slot, so they follow in the order the card prints them.
+    assert names[9:] == ["pcn", "date_issued", "marital_status"]
+    # The suffix is carried by the QR and printed nowhere, so it can only ever
+    # arrive on a two-sided scan.
+    optional = {f["name"] for f in philsys["fields"] if not f["required"]}
+    assert {"suffix", "middle_name", "marital_status", "blood_type"} <= optional
+    # The reviewer is told the QR is worth getting in frame.
+    assert "QR" in philsys["back_guidance"]
+
+
+def test_scan_returns_the_national_id_s_qr_fields_over_http(client, sample):
+    response = client.post(
+        "/v1/scan",
+        headers=TOKEN,
+        files={
+            "file": ("front.jpg", sample("philsys.jpg"), "image/jpeg"),
+            "file_back": ("back.jpg", sample("philsys_back.jpg"), "image/jpeg"),
+        },
+        data={"document_type": "philsys"},
+    )
+    assert response.status_code == 200
+
+    body = response.json()
+    assert "qr_read" in body["notes"]
+    # Read from the back's QR, but it is the front the reviewer should be shown
+    # to check it against.
+    assert body["fields"]["pcn"]["value"] == "3921-4408-7716-2085"
+    assert body["fields"]["pcn"]["source"] == "barcode"
+    assert body["fields"]["pcn"]["side"] == "front"
+    assert body["fields"]["pcn"]["block_ids"] == []

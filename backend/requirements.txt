@@ -10,6 +10,12 @@ opencv-python-headless==4.10.0.84
 numpy==2.5.2
 pillow==11.1.0
 rapidfuzz==3.11.0
+# Reads the PhilID's QR code. OpenCV ships a QR decoder and it is not enough:
+# the payload is a signed JSON blob, which puts the code at 73x73 modules or
+# more, and cv2.QRCodeDetector returns an empty string on every one of them
+# even from a clean synthetic render. zxing-cpp reads those, and ships as a
+# self-contained wheel with no system libzbar to install.
+zxing-cpp==3.1.1
 
 # NOTE: rapidocr-onnxruntime hard-depends on `opencv-python` (the GUI build), so
 # listing `opencv-python-headless` here does not by itself keep libGL out. After

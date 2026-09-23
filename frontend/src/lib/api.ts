@@ -28,6 +28,9 @@ export interface Quality {
 
 export type FieldSource = "ocr" | "mrz" | "barcode";
 
+/** Which capture a value came from. A card with a back is two photographs. */
+export type Side = "front" | "back";
+
 export interface ExtractedField {
   value: string | null;
   confidence: number;
@@ -35,12 +38,17 @@ export interface ExtractedField {
   warning: string | null;
   block_ids: string[];
   label_block_id: string | null;
+  /** The capture this was read from; block_ids index that side's blocks. */
+  side: Side;
 }
 
 export interface ScanResponse {
   status: "ok" | "rejected";
   quality: Quality;
+  /** Null unless a back was sent. A failed back never rejects the scan. */
+  back_quality: Quality | null;
   blocks: TextBlock[];
+  back_blocks: TextBlock[];
   fields: Record<string, ExtractedField>;
   /** The type the reviewer declared before capturing. */
   document_type: string;
@@ -57,6 +65,7 @@ export interface DocumentField {
   label: string;
   required: boolean;
   hint: string | null;
+  side: Side;
 }
 
 export interface DocumentType {
@@ -64,6 +73,11 @@ export interface DocumentType {
   label: string;
   description: string;
   guidance: string | null;
+  /** Whether this type is captured twice. Drives the second capture step. */
+  has_back: boolean;
+  back_guidance: string | null;
+  /** What to say under the second capture once it is taken. */
+  back_caption: string | null;
   fields: DocumentField[];
 }
 
@@ -86,6 +100,7 @@ export class ScanError extends Error {}
 export async function scan(
   image: Blob,
   documentType: string,
+  back?: Blob | null,
   signal?: AbortSignal,
 ): Promise<ScanResponse> {
   const body = new FormData();
@@ -93,6 +108,9 @@ export async function scan(
   // The declared type decides which field table extraction reads against, so
   // it travels with the image rather than being inferred from it.
   body.append("document_type", documentType);
+  // Both faces go in one request and come back as one record. A type with a
+  // back can still be scanned without one — the fields arrive empty and say so.
+  if (back) body.append("file_back", back, "capture-back.jpg");
 
   let response: Response;
   try {

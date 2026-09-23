@@ -3,13 +3,22 @@
 #
 #   ./dev.sh              backend + frontend, logs interleaved, Ctrl-C stops both
 #   ./dev.sh start -d     same, detached — returns the shell
+#   ./dev.sh start --lan  also reachable from other devices on this network
 #   ./dev.sh stop         stop whatever this script started
-#   ./dev.sh restart [-d]
+#   ./dev.sh restart [-d] [--lan]
 #   ./dev.sh status
 #   ./dev.sh logs [backend|frontend]
 #
 # The backend must run with cwd=backend: pydantic-settings reads .env relative
 # to the working directory, and the token lives there.
+#
+# --lan is for testing captures on a real phone. It binds both servers to every
+# interface and rewrites the two settings that hardcode loopback: the browser's
+# base URL for the API, and the backend's CORS allowlist. Both are passed as
+# environment variables, which win over .env, so nothing on disk changes and a
+# plain ./dev.sh goes back to loopback-only. Anyone on the network can then
+# reach the service with the shared secret that ships in the bundle — fine on a
+# home or office LAN, not on a cafe's.
 
 set -uo pipefail
 
@@ -24,6 +33,17 @@ FRONTEND_PORT=${FRONTEND_PORT:-5173}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-2}
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
+
+# The address other devices can reach this machine on. Taken from whichever
+# interface carries the default route, so it follows a move between Wi-Fi and
+# Ethernet instead of assuming en0.
+lan_address() {
+  local iface addr
+  iface=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2; exit }')
+  [[ -n "$iface" ]] || return 1
+  addr=$(ipconfig getifaddr "$iface" 2>/dev/null) || return 1
+  [[ -n "$addr" ]] && printf '%s' "$addr"
+}
 
 pidfile() { printf '%s/%s.pid' "$RUN_DIR" "$1"; }
 logfile() { printf '%s/%s.log' "$RUN_DIR" "$1"; }
@@ -81,21 +101,38 @@ spawn() {
 }
 
 start() {
-  local detach=${1:-no}
+  local detach=${1:-no} lan=${2:-no}
   preflight
   mkdir -p "$RUN_DIR"
+
+  # Loopback unless --lan. Both servers default to it; naming it either way
+  # keeps the two branches symmetrical.
+  local host=127.0.0.1 host_ip=
+  if [[ "$lan" == lan ]]; then
+    host_ip=$(lan_address) ||
+      die "no default route — this machine is not on a network right now."
+    host=0.0.0.0
+
+    # The phone's 'localhost' is the phone, so the bundle needs the address of
+    # this machine, and the backend has to accept that origin in turn.
+    export VITE_OCR_BASE_URL="http://$host_ip:$BACKEND_PORT"
+    export OCR_CORS_ORIGINS="[\"http://$host_ip:$FRONTEND_PORT\"]"
+  fi
 
   # set -m puts each background job in its own process group even though this
   # is a non-interactive shell; setsid is not available on macOS.
   set -m
   spawn backend "$ROOT/backend" \
-    .venv/bin/uvicorn app.main:app --reload --port "$BACKEND_PORT"
+    .venv/bin/uvicorn app.main:app --reload --host "$host" --port "$BACKEND_PORT"
   spawn frontend "$ROOT/frontend" \
-    npm run dev -- --port "$FRONTEND_PORT" --strictPort
+    npm run dev -- --host "$host" --port "$FRONTEND_PORT" --strictPort
   set +m
 
   echo "backend   http://localhost:$BACKEND_PORT   (pid $(running_pid backend))"
   echo "frontend  http://localhost:$FRONTEND_PORT   (pid $(running_pid frontend))"
+  if [[ -n "$host_ip" ]]; then
+    echo "on LAN    http://$host_ip:$FRONTEND_PORT   (open this on the phone)"
+  fi
   echo "logs      $RUN_DIR/{backend,frontend}.log"
 
   if [[ "$detach" == "detach" ]]; then
@@ -201,21 +238,27 @@ status() {
 }
 
 DETACH=no
+LAN=no
 
-# Sets DETACH rather than echoing it: die inside a command substitution would
+# Sets globals rather than echoing them: die inside a command substitution would
 # only kill the subshell, and the caller would carry on with an empty value.
-parse_detach() {
-  case "${1:-}" in
-    -d|--detach) DETACH=detach ;;
-    '')          DETACH=no ;;
-    *)           die "unknown option: $1 (start and restart take only -d)" ;;
-  esac
+parse_flags() {
+  DETACH=no
+  LAN=no
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -d|--detach) DETACH=detach ;;
+      --lan)       LAN=lan ;;
+      *)           die "unknown option: $1 (start and restart take -d and --lan)" ;;
+    esac
+    shift
+  done
 }
 
 case "${1:-start}" in
-  start)   parse_detach "${2:-}"; start "$DETACH" ;;
+  start)   shift || true; parse_flags "$@"; start "$DETACH" "$LAN" ;;
   stop)    stop ;;
-  restart) parse_detach "${2:-}"; stop; start "$DETACH" ;;
+  restart) shift || true; parse_flags "$@"; stop; start "$DETACH" "$LAN" ;;
   status)  status ;;
   logs)
     case "${2:-both}" in

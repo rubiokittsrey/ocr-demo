@@ -53,6 +53,7 @@ Once both halves install cleanly, `./dev.sh` does the above in one terminal:
 ```bash
 ./dev.sh                # both servers, logs interleaved, Ctrl-C stops both
 ./dev.sh start -d       # detached — returns the shell
+./dev.sh start --lan    # also reachable from other devices on this network
 ./dev.sh stop           # stop both
 ./dev.sh status
 ./dev.sh logs [backend|frontend]
@@ -65,6 +66,32 @@ keeps port 8000. Pids and logs live in `.dev/`. It is a convenience over the
 two-terminal setup, not a replacement for understanding it: when something
 fails to start, the error is in `.dev/backend.log`.
 
+### Testing on a phone
+
+Both servers bind to loopback by default. `--lan` binds them to every interface
+instead, and prints the URL to open on the other device. It also overrides two
+settings that would otherwise point the phone at itself: `VITE_OCR_BASE_URL`,
+so the bundle calls this machine rather than `localhost`, and
+`OCR_CORS_ORIGINS`, so the backend accepts that origin. Both are passed as
+environment variables, which take precedence over `.env`, so nothing on disk
+changes and a plain `./dev.sh` is loopback-only again.
+
+The address is read from whichever interface holds the default route, so it
+follows a move between Wi-Fi and Ethernet — but it is a DHCP lease, and a
+device that gets a new one needs the servers restarted to pick it up. macOS may
+also ask to allow incoming connections the first time.
+
+Capture works over plain HTTP because the capture control is an
+`<input type="file" capture="environment">`, which hands off to the phone's own
+camera app. A future move to `getUserMedia` would need HTTPS: browsers only
+grant camera access on a secure origin, and `localhost` is the one exemption.
+
+Note what this exposes. The shared secret ships in the bundle, so on `--lan`
+anyone on the network can reach the scanning service and post images to it.
+That is a stated prototype shortcut ("The service token is in the client
+bundle", below) and it holds on a home or office network; it does not hold on
+an untrusted one.
+
 ## Verifying the backend
 
 Do this before touching the frontend. Debugging OCR through a UI you just wrote
@@ -73,7 +100,7 @@ is a bad use of an afternoon.
 ```bash
 cd backend
 ./verify.sh            # needs the server running, plus curl and jq
-python -m pytest       # 99 tests, no server needed
+python -m pytest       # 233 tests, no server needed
 ```
 
 `verify.sh` covers readiness, auth, extraction, the quality gate, EXIF handling,
@@ -101,6 +128,8 @@ Currently supported:
 | id | fields |
 | --- | --- |
 | `philhealth` | PIN, name, date of birth, sex, address |
+| `drivers_license` | **front:** name, nationality, sex, date of birth, weight, height, address, licence number, expiration date, agency code, blood type, eyes colour, DL codes, conditions<br>**back:** serial number, organ donation, emergency contact name / address / number |
+| `philsys` | **front:** card number, last name, given names, middle name, suffix, date of birth, address<br>**back:** date of issue, sex, blood type, marital status, place of birth<br>**QR:** name, suffix, date of birth, sex, place of birth, card number, date of issue |
 | `generic` | surname, given names, middle name, date of birth, sex, nationality, ID number, expiry, address — plus passport MRZ |
 
 The type travels with the image (`document_type` on `/v1/scan`), and the
@@ -110,10 +139,34 @@ fall back to `generic` — a client sending a stale id would otherwise get a
 plausible response against the wrong field table.
 
 `GET /v1/document-types` serves the catalog: types, field names, labels, order,
-and which fields are optional. The frontend's picker and review form are both
-driven from it rather than from a second hardcoded copy, because two
-hand-maintained lists of field names will not stay in agreement with what
-extraction actually returns.
+which fields are optional, and which face each is printed on. The frontend's
+picker, capture steps, and review form are all driven from it rather than from a
+second hardcoded copy, because two hand-maintained lists of field names will not
+stay in agreement with what extraction actually returns. A type whose entry says
+`has_back` is captured twice — see [Cards with two faces](#cards-with-two-faces).
+
+**Field order is canonical, not per card.** Every type answers in one order —
+first name, middle name, last name, suffix, address, place of birth, date of
+birth, sex, nationality, height, weight, blood type, then the emergency
+contact's name, address and number — limited to the slots that type actually
+fills. A card that prints nothing for a slot simply has no such field: nothing
+is invented to pad the shape out. What a card carries that the order has no
+slot for — a PhilHealth PIN, a licence number, a PhilSys card number — follows
+the canonical block in the order it is printed, because dropping it would throw
+away something the card actually provides. `CANONICAL_ORDER` in
+`documents.py` is the single place that order is written down; the catalog, the
+review form, the confirmed list and the `fields` map of every scan response all
+take it from there.
+
+Two of these cards print the name as one line — `RUBIO, KITTS REY MATABARAN` —
+and nothing on the card marks where the middle name begins. That field stays one
+field and sorts where the name group starts. Splitting it would be a guess
+dressed as a read.
+
+Height is the one value converted on the way out: the licence prints metres
+(`1.60`), the record answers centimetres (`160`). Parsing still follows the
+card, so a decimal point OCR drops is still recovered — see
+`validate_height_cm`.
 
 **Adding a type** is one `DocumentSpec` in `backend/app/documents.py`. Nothing
 else changes — the catalog endpoint, the picker, and the review form all read
@@ -137,6 +190,11 @@ Three strategies, in order, each filling only what the last left empty:
 3. **Label-anchored OCR.** Find the block whose text fuzzy-matches a known label,
    take the nearest block to its right (or below), validate the candidate against
    the field's expected shape before accepting.
+
+A fourth input sits outside that order because it is not read from either face
+in isolation: the national ID's **QR code**, decoded from the back and merged
+once both faces are in one map — see
+[The QR on the back is readable](#the-qr-on-the-back-is-readable-and-unverified).
 
 Fixed coordinate ROIs are deliberately not used — they break the first time a
 card is redesigned, and break silently, producing plausible wrong values.
@@ -185,6 +243,170 @@ Three things it has to get right, each with a test:
 Anchors are still declared for these fields, because the older labelled PIC
 design is in circulation too and label anchoring runs as the fallback. A card
 only has to match one of the two.
+
+### Cards that label in rows
+
+The LTO driver's licence is the opposite case: every value is labelled, but the
+labels sit in rows *above* their values, up to five to a line.
+
+```
+Nationality  Sex  Date of Birth  Weight (kg)  Height(m)
+PHL          M    1996/10/23     57           1.60
+```
+
+Anchoring rightward from `Nationality` lands on `Sex` — the next label along —
+and the block after that is a value belonging to a different field. So every
+field on this type sets `direction="below"`, which is what that knob is for.
+
+Two failure modes come with that shape, and both are tested:
+
+- **A merged label row.** OCR sometimes returns the whole row as one block.
+  Matching `Nationality` at the head of it would leave `Sex Date of Birth
+  Weight (kg) Height(m)` standing as the value — and that passes a name
+  validator cleanly. A remainder that begins with another of the card's own
+  labels is refused, so the field comes back empty instead.
+- **Short anchors that match values.** `NONE`, the usual `Conditions` value,
+  scores 75 against the anchor `name` — over the 74 threshold — and would be
+  filtered out as another field's label. The licence anchors its name field on
+  the full phrase the card prints, `Last Name, First Name, Middle Name`, and
+  never on `name` alone.
+
+The address is the one field that wraps. A label-anchored field marked
+`multiline` takes the lines below the one it matched, stopping at the next
+label, because that is what the card itself uses to end a field. It is set only
+on types whose layout is known: on an unfamiliar card the text under a value is
+as likely to be something else entirely, which is why `generic` does not set it.
+
+### Cards with two faces
+
+A type may declare `back_fields`. That makes it a second capture, not a second
+document type: one ID is one record, and a serial number filed away from the
+licence number it cross-checks is worth much less than one filed beside it.
+
+The two faces share nothing. Not the field table, not the label vocabulary, and
+not the blocks, because they are two photographs. Scoping the vocabulary per
+face is not tidiness — the licence's back prints `NAME:` for the emergency
+contact, and `NONE`, the Conditions value on the front, scores 75 against the
+anchor `name`. Pooled, the front's value would be filtered away as a label
+belonging to the other side of the card.
+
+```
+POST /v1/scan   file=<front>  file_back=<back>  document_type=drivers_license
+```
+
+`file_back` is optional on every type, and a 400 on types that declare no back.
+What comes back is one merged field map in the canonical order above, each
+field carrying the `side` it was read from, plus `back_blocks` and
+`back_quality` alongside the front's. Block ids from the back are prefixed, so one field map indexes both
+captures without collisions.
+
+Three rules the flow follows, each with a test:
+
+- **A bad back never costs a good front.** The front carries the identity, so a
+  back that fails its quality gates comes back as a `back_image_rejected` note
+  with its fields empty — not as a rejected scan. The client re-prompts for the
+  second frame only, and the reviewer can skip it entirely and type those fields.
+- **Every declared field is present either way.** A front-only scan of a
+  two-sided type returns the back's fields empty, warned as not captured. The
+  review form renders one input per field whether or not the photo was taken.
+- **The same face twice is flagged.** `back_markers` is wording unique to the
+  back — `in case of emergency`, not `land transportation office`, which is
+  printed on both — so photographing the front twice raises
+  `back_marker_missing` rather than passing silently.
+
+### Cards that label in two languages
+
+The PhilID prints a bilingual pair above every value — `Apelyido/Last Name`,
+`Petsa ng Kapanganakan/Date of Birth` — in one left-aligned column, so it reads
+like the licence and anchors downward for the same reason.
+
+Two things about it are its own:
+
+- **The card number carries no label at all.** It stands alone above the
+  photograph, so there is nothing to anchor to. It is found by its own format
+  instead (`self_anchored`), which is only safe because sixteen digits in four
+  groups is a shape nothing else on the card has.
+- **The whole printed pair is the anchor.** `Apelyido/Last Name` is matched as
+  written, with the slash stripped. Matching on `last name` alone would score
+  the label row against itself; the English half is kept only as a fallback for
+  a capture where OCR split the pair.
+
+**The 16-digit number on the front is the card number (PCN), not the PhilSys
+Number.** The permanent 12-digit PSN is microprinted on the back precisely so it
+is not casually captured, and [RA 11055](https://philsys.gov.ph/philsys-number/)
+puts criminal penalties behind collecting it. The PCN validator therefore
+rejects twelve digits rather than accepting them as a short read — the length
+check is a privacy boundary, not only a misread catcher.
+
+### The QR on the back is readable, and unverified
+
+The exact opposite of the licence's barcode below, and worth reading for it.
+The PhilID's QR is plain JSON, signed but not encrypted:
+
+```json
+{"DateIssued": "2022-11-04", "Issuer": "PSA",
+ "subject": {"Suffix": "", "lName": "...", "fName": "...", "mName": "...",
+             "sex": "MALE", "BF": "[2, 7]", "DOB": "1990-03-14",
+             "POB": "...", "PCN": "3921440877162085"},
+ "signature": "...", "alg": "Ed25519"}
+```
+
+So the QR is **on the back and mostly about the front**: the name, the birth
+date and the card number are printed on face one and repeated in the code on
+face two. That is why it is merged after both captures are in one field map
+rather than inside either side's extraction, and why a `pcn` sourced `barcode`
+still reports `side: front` — that is the face a reviewer should be looking at
+to check it.
+
+**Where it speaks, it wins.** Reed-Solomon means the payload is recovered
+exactly or not at all; there is no QR equivalent of reading `0` as `O`. It
+outranks the print for the same reason the MRZ does — and it goes through the
+same validators, because a payload is a licence to skip guessing, not to skip
+checking. The fields it does not carry — address, blood type, marital status —
+stay with the print.
+
+**Where it disagrees with the print, both are reported.** The field takes the
+payload's value and carries the printed one in its warning, and the response
+notes `qr_disagrees_with_print`. The comparison ignores spacing: PP-OCR drops
+the spaces inside bold set text, so `DELACRUZ` against `DELA CRUZ` is the
+recogniser's spacing and not the card's content, and flagging it would fire on
+nearly every genuine scan.
+
+**It is not evidence the card is genuine.** Nothing here verifies the Ed25519
+signature. Doing so needs a crypto dependency and PSA's public key, and the key
+in circulation comes from [PhilSys Check](https://verify.philsys.gov.ph/) rather
+than from a PSA publication — a stale one would mark every real card as forged,
+which is worse than not checking. Unverified, the payload is *self-asserted*:
+anyone can print a card whose QR agrees with it perfectly. What the cross-check
+catches is a card whose two faces disagree, never a consistent fake. A payload
+carrying no signature at all is flagged (`qr_payload_unsigned`), because every
+PSA-issued one has one.
+
+Only the physical card's payload is read. The ePhilID paper printout carries a
+different encoding — base45, deflate, CBOR — and is a different document with a
+different capture flow.
+
+**OpenCV cannot read it.** A signed payload puts the symbol at 73×73 modules or
+more, and `cv2.QRCodeDetector` returns an empty string on every one of them,
+including a clean synthetic render at 6 pixels per module. That is the whole
+reason `zxing-cpp` is a dependency; it ships as a self-contained wheel with no
+system `libzbar` to install.
+
+### The barcode on the back is encrypted
+
+It decodes: a valid PDF417, 1024 bytes, 6% ECC, read off a phone photo of a real
+card. What comes out is not readable. The payload carries 7.82 bits of entropy
+per byte across 254 distinct values, has no compression or container header, and
+contains none of the card's own values — not the name, the licence number, the
+serial number, or `PHL`.
+
+This is worth stating plainly because the assumption runs the other way. A US or
+Canadian licence carries an [AAMVA](https://www.aamva.org/) barcode in plain
+text, and reading it beats OCR outright, the way an MRZ does. The LTO's does not
+work like that: it is a fixed-size encrypted blob for LTO's own readers, the
+same shape as South Africa's. Reports that it holds the holder's fingerprints
+and photograph are consistent with the size. Without the issuer's key there is
+nothing in it, so the text on the card is all there is to read.
 
 ## Before this is used for real
 
@@ -244,6 +466,23 @@ Check the order against a handful of real cards before this is used for real,
 and note that `backend/samples/philhealth.jpg` is drawn from the same single
 card, so it cannot catch that class of error.
 
+**The national ID field table is the current card, and the QR is unverified.**
+The fields, their bilingual labels, and the QR payload's shape were taken from
+the PhilID in circulation now. Two things are worth doing before this is trusted
+in anger. Verify the signature: it needs an Ed25519 dependency and PSA's public
+key, and once a key can be sourced and rotated safely, `qr_read` stops meaning
+"transcribed accurately" and starts meaning "issued by PSA". And decide what
+happens to the payload's `BF` — the best-capture finger indices, which this
+service reads and deliberately drops, because it is biometric metadata printed
+nowhere on the card and a reviewer has nothing to check it against.
+
+**The licence field table is the current card.** The fields, their labels, and
+the DL-code and condition legends were taken from the LTO card in circulation
+now and checked against a real one, front and back. A licence printing
+`Restrictions` and numeric codes is the superseded design: `dl_codes` will
+reject its values rather than mis-read them, which is the intended behaviour but
+means that card needs its own type.
+
 **Images are not persisted.** If that changes, encrypt at rest with a short
 retention window, and make it a deliberate decision rather than a side effect —
 holding ID photos server-side is a meaningfully different liability profile from
@@ -258,9 +497,11 @@ These are local-only and named so they don't quietly become production:
   `X-Service-Token` header is in place already so the contract does not change
   when Express is inserted.
 - **The service token is in the client bundle.** Only acceptable because the
-  service is local. Express holds it in production.
+  service is local — `./dev.sh --lan` widens "local" to everyone on the
+  network. Express holds it in production.
 - **CORS is open to `localhost:5173`.** Marked in `backend/app/main.py`; it goes
-  away once Express fronts the service.
+  away once Express fronts the service. `--lan` swaps in the LAN origin for the
+  run rather than adding to it, so only one frontend origin is ever allowed.
 
 ## Deviations from the build guide
 

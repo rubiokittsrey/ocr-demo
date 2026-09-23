@@ -17,7 +17,38 @@ function noteCopy(code: string, documentLabel: string): string {
   if (code === "document_marker_missing") {
     return `This capture does not carry the wording a ${documentLabel} normally shows. Check you picked the right ID type — the fields below were read as a ${documentLabel} either way.`;
   }
+  if (code === "back_marker_missing") {
+    return `The second capture does not carry the wording the back of a ${documentLabel} shows. Check it is the back of the card and not the front again — its fields were read either way.`;
+  }
+  if (code === "back_image_rejected") {
+    return "The back could not be read clearly, so its fields are blank. Type them from the card, or scan again.";
+  }
+  if (code === "qr_read") {
+    return "The QR code on the back was read. The fields it covers came from it rather than from the print, and cannot have been misread.";
+  }
+  if (code === "qr_not_found") {
+    return "No QR code could be read on the back, so every field was read from the print. Check the values below, or scan the back again with the code fully in frame.";
+  }
+  if (code === "qr_not_philsys") {
+    return "A QR code was read but it is not the one this card carries. Check the second capture is the back of the card itself.";
+  }
+  if (code === "qr_disagrees_with_print") {
+    return "The QR code and the printed text disagree about a field. Both are shown below — the printed value is quoted under the field that differs. Look at the card before accepting either.";
+  }
+  if (code === "qr_payload_unsigned") {
+    return "The QR code carries no issuer signature. A genuine card's does. Treat what it says as unverified and check it against the print.";
+  }
+  if (code === "qr_value_rejected") {
+    return "The QR code was read but one of its values did not make sense for the field it belongs to. That field kept whatever the print gave it.";
+  }
   return "Something about this capture was unusual. Check the values carefully.";
+}
+
+// Most notes are things to act on. "The QR read cleanly" is the exception: it
+// explains where the values came from, and dressing it as a warning would
+// train the reviewer to skim past the ones that are.
+function noteTone(code: string): "warning" | "info" {
+  return code === "qr_read" ? "info" : "warning";
 }
 
 // "ok" is read-and-trusted, "flagged" is read-but-doubtful, "missing" is a
@@ -38,6 +69,8 @@ interface Props {
   documentType: DocumentType;
   scan: ScanResponse;
   imageUrl: string;
+  /** The second capture, for types that have one and were not skipped. */
+  backImageUrl: string | null;
   onConfirm: (values: Record<string, string>) => void;
   onRetake: () => void;
 }
@@ -46,6 +79,7 @@ export function ReviewStep({
   documentType,
   scan,
   imageUrl,
+  backImageUrl,
   onConfirm,
   onRetake,
 }: Props) {
@@ -66,14 +100,26 @@ export function ReviewStep({
   const [hoveredBlock, setHoveredBlock] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
+  // One list over both captures. Block ids are distinct across the pair, so a
+  // single highlight set drives both overlays without any disambiguation.
+  const allBlocks = useMemo(
+    () => [
+      ...scan.blocks.map((block) => ({ block, side: "front" as const })),
+      ...scan.back_blocks.map((block) => ({ block, side: "back" as const })),
+    ],
+    [scan.blocks, scan.back_blocks],
+  );
+
   const labelByName = useMemo(
     () => new Map(documentType.fields.map((spec) => [spec.name, spec.label])),
     [documentType.fields],
   );
 
-  // Field order comes from the document type, not from the response object —
-  // it is the order the fields appear on the card, and it is the order the
-  // reviewer's eye will travel down the image beside this form.
+  // Field order comes from the document type, not from the response object: the
+  // catalog serves one canonical order for every type, so a record read off a
+  // licence is laid out the same way as one read off a PhilID. It is not the
+  // order the card prints, so a field can sit beside one that was photographed
+  // on the other face — which is why each one says which capture it came from.
   const entries = useMemo(
     () =>
       documentType.fields
@@ -133,6 +179,7 @@ export function ReviewStep({
   return (
     <section className="review">
       <div className="review__evidence">
+        {backImageUrl && <p className="evidence__side">Front</p>}
         <BlockOverlay
           imageUrl={imageUrl}
           blocks={scan.blocks}
@@ -143,6 +190,25 @@ export function ReviewStep({
           Hover a field to see where its value came from, or hover a highlighted
           region to find its field.
         </p>
+
+        {/* The second capture, drawn the same way. A field reads off one side or
+            the other, so hovering it lights up whichever image holds it. */}
+        {backImageUrl && (
+          <>
+            <p className="evidence__side">Back</p>
+            <BlockOverlay
+              imageUrl={backImageUrl}
+              blocks={scan.back_blocks}
+              activeBlockIds={highlighted}
+              onHoverBlock={setHoveredBlock}
+            />
+            {/* Served with the type, not written here: how much of the back
+                is actually read is different for every card. */}
+            {documentType.back_caption && (
+              <p className="evidence__caption">{documentType.back_caption}</p>
+            )}
+          </>
+        )}
       </div>
 
       <form
@@ -160,7 +226,7 @@ export function ReviewStep({
         </p>
 
         {scan.notes.map((code) => (
-          <p className="notice notice--inline" data-tone="warning" role="status" key={code}>
+          <p className="notice notice--inline" data-tone={noteTone(code)} role="status" key={code}>
             {noteCopy(code, documentType.label)}
           </p>
         ))}
@@ -170,7 +236,13 @@ export function ReviewStep({
           <span>{scan.layout ?? "unknown layout"}</span>
           <span>blur {scan.quality.blur_score.toFixed(0)}</span>
           <span>glare {(scan.quality.glare_ratio * 100).toFixed(2)}%</span>
-          <span>{scan.blocks.length} regions</span>
+          {scan.back_quality && (
+            <span>
+              back blur {scan.back_quality.blur_score.toFixed(0)} · glare{" "}
+              {(scan.back_quality.glare_ratio * 100).toFixed(2)}%
+            </span>
+          )}
+          <span>{allBlocks.length} regions</span>
         </p>
 
         {entries.map(([spec, field]) => {
@@ -187,6 +259,10 @@ export function ReviewStep({
             >
               <span className="field__head">
                 <span className="field__label">{spec.label}</span>
+                {/* Only worth saying when there are two photographs to confuse. */}
+                {documentType.has_back && spec.side === "back" && (
+                  <span className="field__side">back</span>
+                )}
                 {attention === "ok" ? (
                   <span className="field__badge" data-tone="ok">
                     {SOURCE_LABELS[field.source]} · {Math.round(field.confidence * 100)}%
@@ -249,8 +325,8 @@ export function ReviewStep({
             an anchoring one. */}
         <details className="raw" open>
           <summary className="raw__summary">
-            Raw text · {scan.blocks.length}{" "}
-            {scan.blocks.length === 1 ? "region" : "regions"}
+            Raw text · {allBlocks.length}{" "}
+            {allBlocks.length === 1 ? "region" : "regions"}
           </summary>
 
           <div className="raw__head">
@@ -263,7 +339,7 @@ export function ReviewStep({
               type="button"
               onClick={async () => {
                 await navigator.clipboard.writeText(
-                  scan.blocks.map((block) => block.text).join("\n"),
+                  allBlocks.map(({ block }) => block.text).join("\n"),
                 );
                 setCopied(true);
                 window.setTimeout(() => setCopied(false), 1500);
@@ -274,7 +350,7 @@ export function ReviewStep({
           </div>
 
           <ol className="raw__list">
-            {scan.blocks.map((block) => {
+            {allBlocks.map(({ block, side }) => {
               const usedBy = fieldForBlock.get(block.id);
               return (
                 <li
@@ -286,6 +362,7 @@ export function ReviewStep({
                 >
                   <span className="raw__text">{block.text}</span>
                   <span className="raw__meta">
+                    {backImageUrl && <>{side} · </>}
                     {/* Position matters here: the common anchoring failure is a
                         value sitting further from its label than the geometry
                         tolerances allow, and that is only visible as numbers. */}
@@ -305,7 +382,7 @@ export function ReviewStep({
             })}
           </ol>
 
-          {scan.blocks.length === 0 && (
+          {allBlocks.length === 0 && (
             <p className="raw__empty">
               Nothing was recognised in this capture at all.
             </p>

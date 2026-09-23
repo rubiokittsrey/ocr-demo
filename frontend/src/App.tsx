@@ -9,20 +9,39 @@ import {
   ScanError,
   type DocumentType,
   type ScanResponse,
+  type Side,
 } from "./lib/api";
+
+/** A frame that has been taken but not yet sent. */
+interface Captured {
+  blob: Blob;
+  url: string;
+}
 
 // Four states is a useState union, not a store. Every step past the first
 // carries the chosen document type, because nothing downstream is meaningful
 // without it — which is exactly why it is in the type rather than beside it.
+//
+// The capture step carries the side it is asking for and the front it may
+// already be holding. A two-sided card is captured twice and scanned once, so
+// the front has to survive the second capture — including a second capture that
+// fails, which must never cost a front that read cleanly.
 type State =
   | { step: "select" }
-  | { step: "capture"; documentType: DocumentType; notice: Notice | null }
+  | {
+      step: "capture";
+      documentType: DocumentType;
+      side: Side;
+      front: Captured | null;
+      notice: Notice | null;
+    }
   | { step: "processing"; documentType: DocumentType }
   | {
       step: "review";
       documentType: DocumentType;
       scan: ScanResponse;
       imageUrl: string;
+      backImageUrl: string | null;
     }
   | { step: "confirmed"; documentType: DocumentType; values: Record<string, string> };
 
@@ -53,7 +72,8 @@ export default function App() {
   const [documentTypes, setDocumentTypes] = useState<DocumentType[]>([]);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [serviceUp, setServiceUp] = useState<boolean | null>(null);
-  const imageUrlRef = useRef<string | null>(null);
+  // Both captures' object URLs, so neither leaks when the run restarts.
+  const imageUrlsRef = useRef<string[]>([]);
   const [catalogAttempt, setCatalogAttempt] = useState(0);
 
   useEffect(() => {
@@ -84,48 +104,99 @@ export default function App() {
 
   useEffect(
     () => () => {
-      if (imageUrlRef.current) URL.revokeObjectURL(imageUrlRef.current);
+      for (const url of imageUrlsRef.current) URL.revokeObjectURL(url);
     },
     [],
   );
 
-  const releaseImage = useCallback(() => {
-    if (imageUrlRef.current) {
-      URL.revokeObjectURL(imageUrlRef.current);
-      imageUrlRef.current = null;
-    }
+  const releaseImages = useCallback((keep: string[] = []) => {
+    imageUrlsRef.current = imageUrlsRef.current.filter((url) => {
+      if (keep.includes(url)) return true;
+      URL.revokeObjectURL(url);
+      return false;
+    });
   }, []);
 
-  async function handleCaptured(
+  function handleCaptured(
     documentType: DocumentType,
+    side: Side,
+    front: Captured | null,
     image: Blob,
     previewUrl: string,
   ) {
-    releaseImage();
-    imageUrlRef.current = previewUrl;
+    imageUrlsRef.current.push(previewUrl);
+    const captured: Captured = { blob: image, url: previewUrl };
+
+    // The front of a two-sided card is not scanned on its own: asking for the
+    // back first and sending both together is what makes one ID one record.
+    if (side === "front" && documentType.has_back) {
+      setState({
+        step: "capture",
+        documentType,
+        side: "back",
+        front: captured,
+        notice: null,
+      });
+      return;
+    }
+
+    const pair =
+      side === "back" ? { front: front as Captured, back: captured } : { front: captured, back: null };
+    void runScan(documentType, pair.front, pair.back);
+  }
+
+  async function runScan(
+    documentType: DocumentType,
+    front: Captured,
+    back: Captured | null,
+  ) {
     setState({ step: "processing", documentType });
 
     try {
-      const result = await postScan(image, documentType.id);
+      const result = await postScan(front.blob, documentType.id, back?.blob ?? null);
 
       if (result.status === "rejected") {
         // A rejected frame costs nothing and tells the client what to re-prompt
         // for, so go straight back to capture with the specific reason.
-        releaseImage();
+        releaseImages();
         setState({
           step: "capture",
           documentType,
+          side: "front",
+          front: null,
           notice: rejectionNotice(result.quality.reasons),
         });
         return;
       }
 
-      setState({ step: "review", documentType, scan: result, imageUrl: previewUrl });
+      // The back failed its own gates. The front is fine and stays captured —
+      // only the second frame is asked for again, and it can be skipped.
+      if (back && result.notes.includes("back_image_rejected")) {
+        releaseImages([front.url]);
+        setState({
+          step: "capture",
+          documentType,
+          side: "back",
+          front,
+          notice: rejectionNotice(result.back_quality?.reasons ?? []),
+        });
+        return;
+      }
+
+      setState({
+        step: "review",
+        documentType,
+        scan: result,
+        imageUrl: front.url,
+        backImageUrl: back?.url ?? null,
+      });
     } catch (error) {
-      releaseImage();
+      releaseImages();
       setState({
         step: "capture",
         documentType,
+        side: "front",
+        front: null,
         notice: {
           tone: "error",
           message:
@@ -138,7 +209,7 @@ export default function App() {
   }
 
   function changeDocumentType() {
-    releaseImage();
+    releaseImages();
     setState({ step: "select" });
   }
 
@@ -181,7 +252,13 @@ export default function App() {
           error={catalogError}
           onRetry={() => setCatalogAttempt((n) => n + 1)}
           onSelect={(documentType) =>
-            setState({ step: "capture", documentType, notice: null })
+            setState({
+              step: "capture",
+              documentType,
+              side: "front",
+              front: null,
+              notice: null,
+            })
           }
         />
       )}
@@ -189,9 +266,21 @@ export default function App() {
       {state.step === "capture" && (
         <CaptureStep
           documentType={state.documentType}
+          side={state.side}
           notice={state.notice}
           onCaptured={(image, previewUrl) =>
-            handleCaptured(state.documentType, image, previewUrl)
+            handleCaptured(
+              state.documentType,
+              state.side,
+              state.front,
+              image,
+              previewUrl,
+            )
+          }
+          onSkip={
+            state.side === "back" && state.front
+              ? () => void runScan(state.documentType, state.front as Captured, null)
+              : undefined
           }
         />
       )}
@@ -210,13 +299,20 @@ export default function App() {
           documentType={state.documentType}
           scan={state.scan}
           imageUrl={state.imageUrl}
+          backImageUrl={state.backImageUrl}
           onConfirm={(values) => {
-            releaseImage();
+            releaseImages();
             setState({ step: "confirmed", documentType: state.documentType, values });
           }}
           onRetake={() => {
-            releaseImage();
-            setState({ step: "capture", documentType: state.documentType, notice: null });
+            releaseImages();
+            setState({
+              step: "capture",
+              documentType: state.documentType,
+              side: "front",
+              front: null,
+              notice: null,
+            });
           }}
         />
       )}
@@ -248,7 +344,13 @@ export default function App() {
               <button
                 className="button button--primary"
                 onClick={() =>
-                  setState({ step: "capture", documentType: state.documentType, notice: null })
+                  setState({
+                    step: "capture",
+                    documentType: state.documentType,
+                    side: "front",
+                    front: null,
+                    notice: null,
+                  })
                 }
               >
                 Scan another {state.documentType.label}

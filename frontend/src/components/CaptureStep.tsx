@@ -1,14 +1,25 @@
 import { useEffect, useRef, useState } from "react";
-import type { DocumentType } from "../lib/api";
+import type { DocumentType, Side } from "../lib/api";
 import { fileToJpeg, startCamera, videoFrameToJpeg } from "../lib/capture";
 
 interface Props {
   documentType: DocumentType;
+  /** Which face this capture is for. Types without a back only ever see "front". */
+  side: Side;
   notice: { tone: "warning" | "error"; message: string } | null;
   onCaptured: (image: Blob, previewUrl: string) => void;
+  /** Offered on the back only: a card whose back will not scan must not be
+   *  able to block a front that already read cleanly. */
+  onSkip?: () => void;
 }
 
-export function CaptureStep({ documentType, notice, onCaptured }: Props) {
+export function CaptureStep({
+  documentType,
+  side,
+  notice,
+  onCaptured,
+  onSkip,
+}: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const stopRef = useRef<(() => void) | null>(null);
   const [live, setLive] = useState(false);
@@ -72,7 +83,18 @@ export function CaptureStep({ documentType, notice, onCaptured }: Props) {
   return (
     <section className="capture">
       <p className="capture__target">
-        Capturing a <strong>{documentType.label}</strong>
+        {documentType.has_back ? (
+          <>
+            Capturing the <strong>{side}</strong> of a {documentType.label}
+            <span className="capture__progress">
+              {side === "front" ? "1 of 2" : "2 of 2"}
+            </span>
+          </>
+        ) : (
+          <>
+            Capturing a <strong>{documentType.label}</strong>
+          </>
+        )}
       </p>
 
       {notice && (
@@ -102,11 +124,11 @@ export function CaptureStep({ documentType, notice, onCaptured }: Props) {
             and keep it square to the camera.
             {/* Per-type framing advice: which part of this card has to be legible
                 is not the same question for every ID. */}
-            {documentType.guidance && (
+            {(side === "back" ? documentType.back_guidance : documentType.guidance) && (
               <>
                 <br />
                 <br />
-                {documentType.guidance}
+                {side === "back" ? documentType.back_guidance : documentType.guidance}
               </>
             )}
           </p>
@@ -137,6 +159,12 @@ export function CaptureStep({ documentType, notice, onCaptured }: Props) {
           />
         </span>
       </div>
+
+      {onSkip && (
+        <button className="button button--quiet" type="button" onClick={onSkip}>
+          Skip the back
+        </button>
+      )}
 
       <p className="capture__hint">
         Every scan is checked by a person before anything is saved. Nothing is stored

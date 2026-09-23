@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from PIL import Image, ImageOps
 
-from app.documents import GENERIC, PHILHEALTH
+from app.documents import DRIVERS_LICENSE, GENERIC, PHILHEALTH, PHILSYS
 from app.main import _process
 from app.preprocess import (
     DecodeError,
@@ -87,7 +87,7 @@ def test_declared_type_bounds_the_fields_that_come_back(engine, settings, sample
 
     assert result.status == "ok"
     assert result.document_type == "philhealth"
-    assert list(result.fields) == [f.name for f in PHILHEALTH.fields]
+    assert list(result.fields) == [f.name for f in PHILHEALTH.ordered_fields()]
     # The generic card's own fields are absent even though they are on the image.
     assert "surname" not in result.fields
     assert "expiry" not in result.fields
@@ -278,3 +278,273 @@ def test_decode_applies_exif_transpose(sample):
         assert img.getexif().get(274) == 6  # stored sideways
         upright = ImageOps.exif_transpose(img)
         assert decoded.shape[:2] == (upright.height, upright.width)
+
+
+def test_drivers_license_capture_reads_its_own_fields(engine, settings, sample):
+    result = _process(sample("drivers_license.jpg"), DRIVERS_LICENSE, engine, settings)
+
+    assert result.status == "ok"
+    assert result.document_type == "drivers_license"
+    # The card carries its own wording, so nothing is flagged about the type.
+    assert result.notes == []
+    # Every value is labelled — no stack, and no MRZ to find on a licence.
+    assert result.layout == "labels"
+
+    fields = result.fields
+    # PP-OCR drops the spaces inside bold set text on this render, so the
+    # comparison is on the characters, not the spacing.
+    assert fields["full_name"].value.replace(" ", "") == "DELACRUZ,JUANANTONIOREYES"
+    assert fields["nationality"].value == "PHL"
+    assert fields["sex"].value == "M"
+    assert fields["birthdate"].value == "1990-03-14"
+    assert fields["license_no"].value == "N02-24-123456"
+    assert fields["expiry"].value == "2028-03-14"
+    assert fields["agency_code"].value == "N02"
+    assert fields["blood_type"].value == "O+"
+    assert fields["dl_codes"].value == "A,A1,B,B1,B2"
+    assert fields["conditions"].value == "NONE"
+    assert fields["weight_kg"].value == "68"
+    assert fields["height_cm"].value == "172"
+
+
+def test_drivers_license_address_survives_its_wrap(engine, settings, sample):
+    """One label, two printed lines. Half an address is a wrong address."""
+    result = _process(sample("drivers_license.jpg"), DRIVERS_LICENSE, engine, settings)
+
+    address = result.fields["address"].value
+    assert "MABINI" in address
+    assert "1109" in address
+    # And it stops where the card's next label starts.
+    assert "N02-24-123456" not in address
+
+
+def test_licence_read_as_generic_misses_what_the_type_would_catch(
+    engine, settings, sample
+):
+    """Why the type is declared, on a card that *does* print labels.
+
+    The generic table finds the fields whose labels it happens to share, but it
+    has no anchor for the licence's own name line, and its `id_number` accepts
+    anything 6–24 characters — so it cannot tell a misread licence number from a
+    good one, and knows nothing of DL codes, conditions, or the agency code.
+    """
+    result = _process(sample("drivers_license.jpg"), GENERIC, engine, settings)
+
+    assert result.fields["surname"].value is None
+    assert result.fields["given_names"].value is None
+    assert "dl_codes" not in result.fields
+    assert "agency_code" not in result.fields
+
+
+def test_both_faces_come_back_as_one_record(engine, settings, sample):
+    result = _process(
+        sample("drivers_license.jpg"),
+        DRIVERS_LICENSE,
+        engine,
+        settings,
+        back=sample("drivers_license_back.jpg"),
+    )
+
+    assert result.status == "ok"
+    assert result.notes == []
+    assert result.back_quality is not None and result.back_quality.passed
+
+    fields = result.fields
+    # One field map over two photographs, answered in the canonical order.
+    assert list(fields) == [f.name for f in DRIVERS_LICENSE.ordered_fields()]
+    assert fields["license_no"].value == "N02-24-123456"
+    assert fields["serial_number"].value == "512340987"
+    assert fields["organ_donation"].value == "WILL NOT DONATE"
+    assert fields["emergency_phone"].value == "09171234567"
+
+    # Each field says which capture it came from, so the reviewer is shown the
+    # right one rather than asked to work it out.
+    assert fields["license_no"].side == "front"
+    assert fields["serial_number"].side == "back"
+
+
+def test_the_two_captures_blocks_never_collide(engine, settings, sample):
+    """One field map indexes both sides, so the ids have to be distinct."""
+    result = _process(
+        sample("drivers_license.jpg"),
+        DRIVERS_LICENSE,
+        engine,
+        settings,
+        back=sample("drivers_license_back.jpg"),
+    )
+
+    assert result.back_blocks
+    ids = [b.id for b in result.blocks] + [b.id for b in result.back_blocks]
+    assert len(ids) == len(set(ids))
+
+    known = set(ids)
+    for field in result.fields.values():
+        assert set(field.block_ids) <= known
+
+
+def test_a_front_only_scan_still_declares_the_back_fields(engine, settings, sample):
+    """The review form renders one input per field either way."""
+    result = _process(sample("drivers_license.jpg"), DRIVERS_LICENSE, engine, settings)
+
+    assert result.status == "ok"
+    assert result.back_quality is None
+    assert result.back_blocks == []
+
+    serial = result.fields["serial_number"]
+    assert serial.value is None
+    assert serial.warning == "the back of the card was not captured"
+    assert serial.side == "back"
+
+
+def test_an_unreadable_back_does_not_cost_the_front(engine, settings, sample):
+    """The front carries the identity. Only the second frame is asked for again."""
+    result = _process(
+        sample("drivers_license.jpg"),
+        DRIVERS_LICENSE,
+        engine,
+        settings,
+        back=sample("blurry.jpg"),
+    )
+
+    assert result.status == "ok"
+    assert "back_image_rejected" in result.notes
+    assert result.back_quality is not None and not result.back_quality.passed
+    # The front read exactly as it would have alone...
+    assert result.fields["license_no"].value == "N02-24-123456"
+    # ...and the back's fields are empty and say why.
+    assert result.fields["serial_number"].value is None
+    assert result.fields["serial_number"].warning == "the back capture could not be read"
+
+
+def test_the_same_face_captured_twice_is_flagged(engine, settings, sample):
+    """Easy to do, and otherwise silent."""
+    result = _process(
+        sample("drivers_license.jpg"),
+        DRIVERS_LICENSE,
+        engine,
+        settings,
+        back=sample("drivers_license.jpg"),
+    )
+
+    assert "back_marker_missing" in result.notes
+    # Advisory, as every marker check is: the scan still succeeded.
+    assert result.status == "ok"
+    assert result.fields["license_no"].value == "N02-24-123456"
+
+
+def test_national_id_front_reads_its_own_fields(engine, settings, sample):
+    result = _process(sample("philsys.jpg"), PHILSYS, engine, settings)
+
+    assert result.status == "ok"
+    assert result.document_type == "philsys"
+    assert result.notes == []
+
+    fields = result.fields
+    # No label is printed anywhere near the card number.
+    assert fields["pcn"].value == "3921-4408-7716-2085"
+    assert fields["pcn"].source == "ocr"
+    # PP-OCR drops the spaces inside bold set text on this render, so the
+    # comparison is on the characters, not the spacing.
+    assert fields["last_name"].value.replace(" ", "") == "DELACRUZ"
+    assert fields["given_names"].value.replace(" ", "") == "JUANANTONIO"
+    assert fields["middle_name"].value == "REYES"
+    assert fields["birthdate"].value == "1990-03-14"
+    assert "MABINI" in fields["address"].value
+
+
+def test_the_national_id_s_qr_is_read_and_preferred(engine, settings, sample):
+    """The whole reason its back is worth capturing.
+
+    Everything the payload covers comes back as `barcode` — including the
+    front's name and card number, which the QR on the *back* carries — and the
+    fields printed only on the card stay with the print.
+    """
+    result = _process(
+        sample("philsys.jpg"),
+        PHILSYS,
+        engine,
+        settings,
+        back=sample("philsys_back.jpg"),
+    )
+
+    assert result.status == "ok"
+    assert "qr_read" in result.notes
+    # Print and payload agree about this card, spacing aside.
+    assert "qr_disagrees_with_print" not in result.notes
+
+    fields = result.fields
+    assert fields["last_name"].source == "barcode"
+    assert fields["last_name"].value == "DELA CRUZ"
+    assert fields["pcn"].source == "barcode"
+    assert fields["pcn"].value == "3921-4408-7716-2085"
+    assert fields["place_of_birth"].source == "barcode"
+
+    # The QR carries none of these, so they are read the only way they can be.
+    assert fields["address"].source == "ocr"
+    assert fields["blood_type"].value == "O+"
+    assert fields["blood_type"].source == "ocr"
+    assert fields["marital_status"].value == "SINGLE"
+    assert fields["marital_status"].source == "ocr"
+
+
+def test_the_qr_repairs_what_the_recogniser_lost(engine, settings, sample):
+    """A QR is recovered exactly or not at all; OCR has no such guarantee."""
+    printed = _process(sample("philsys.jpg"), PHILSYS, engine, settings)
+    with_back = _process(
+        sample("philsys.jpg"),
+        PHILSYS,
+        engine,
+        settings,
+        back=sample("philsys_back.jpg"),
+    )
+
+    # The recogniser ran the two words together; the payload did not.
+    assert printed.fields["given_names"].value == "JUANANTONIO"
+    assert with_back.fields["given_names"].value == "JUAN ANTONIO"
+
+
+def test_a_back_with_no_readable_qr_still_reads_its_print(engine, settings, sample):
+    """A glared or cropped QR costs the payload, not the capture."""
+    result = _process(
+        sample("philsys.jpg"),
+        PHILSYS,
+        engine,
+        settings,
+        back=sample("drivers_license_back.jpg"),
+    )
+
+    assert result.status == "ok"
+    assert "qr_not_found" in result.notes
+    assert "qr_read" not in result.notes
+    # The front is untouched by any of it.
+    assert result.fields["pcn"].value == "3921-4408-7716-2085"
+    assert result.fields["pcn"].source == "ocr"
+
+
+def test_a_front_only_national_id_scan_declares_the_back_s_fields(
+    engine, settings, sample
+):
+    result = _process(sample("philsys.jpg"), PHILSYS, engine, settings)
+
+    assert result.fields["blood_type"].value is None
+    assert result.fields["blood_type"].warning == "the back of the card was not captured"
+    # And nothing is claimed about a QR that was never in frame.
+    assert not [note for note in result.notes if note.startswith("qr")]
+    # The one exception to "every declared field comes back": the suffix has no
+    # anchor because the card prints no suffix line, so a front-only scan has
+    # nothing to say about it and offers the reviewer no input for it.
+    assert "suffix" not in result.fields
+
+
+def test_the_qr_is_not_hunted_for_on_a_type_that_has_none(engine, settings, sample):
+    """Decoding the licence's back would only ever find a false positive."""
+    result = _process(
+        sample("drivers_license.jpg"),
+        DRIVERS_LICENSE,
+        engine,
+        settings,
+        back=sample("drivers_license_back.jpg"),
+    )
+
+    assert not [note for note in result.notes if note.startswith("qr")]
+    assert "qr" not in result.timing_ms

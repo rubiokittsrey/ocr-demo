@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
-from app.documents import PHILHEALTH
-from app.extract import extract_fields
-from app.schemas import Box, TextBlock
+from app.documents import (
+    CANONICAL_ORDER,
+    DOCUMENTS,
+    DRIVERS_LICENSE,
+    PHILHEALTH,
+    PHILSYS,
+    _CANONICAL_ALIASES,
+    _canonical_rank,
+)
+from app.extract import extract_fields, merge_qr_fields
+from app.qr import QrRead
+from app.schemas import Box, ExtractedField, TextBlock
 from app.validate import mrz_check_digit
 
 
@@ -427,3 +436,435 @@ def test_stacked_values_carry_no_label_block():
 
     assert fields["full_name"].label_block_id is None
     assert fields["full_name"].block_ids == ["s1"]
+
+
+# --- driver's licence: labels printed above their values --------------------
+
+# The licence's geometry, at the proportions a photographed card actually has.
+# Its labels come in rows of up to five with the values on the line beneath, so
+# these coordinates are the thing under test — anchoring rightward from
+# "Nationality" lands on "Sex", the next label along.
+_LICENCE_ROWS = (
+    ("Last Name, First Name, Middle Name", 0.345, 0.360, 0.300, 0.020),
+    ("DELA CRUZ, JUAN ANTONIO REYES", 0.345, 0.390, 0.455, 0.030),
+    ("Nationality", 0.345, 0.437, 0.090, 0.020),
+    ("Sex", 0.470, 0.437, 0.030, 0.020),
+    ("Date of Birth", 0.545, 0.437, 0.100, 0.020),
+    ("Weight (kg)", 0.710, 0.437, 0.090, 0.020),
+    ("Height(m)", 0.840, 0.437, 0.080, 0.020),
+    ("PHL", 0.345, 0.473, 0.050, 0.024),
+    ("M", 0.475, 0.473, 0.015, 0.024),
+    ("1990/03/14", 0.545, 0.473, 0.105, 0.024),
+    ("68", 0.720, 0.473, 0.025, 0.024),
+    ("1.72", 0.840, 0.473, 0.055, 0.024),
+    ("Address", 0.345, 0.520, 0.060, 0.020),
+    ("123 MABINI ST, BARANGAY SAN ROQUE,", 0.345, 0.553, 0.560, 0.027),
+    ("QUEZON CITY, METRO MANILA, 1109", 0.345, 0.590, 0.520, 0.027),
+    ("License No.", 0.345, 0.623, 0.105, 0.020),
+    ("Expiration Date", 0.570, 0.623, 0.130, 0.020),
+    ("Agency Code", 0.750, 0.623, 0.110, 0.020),
+    ("N02-24-123456", 0.345, 0.650, 0.190, 0.026),
+    ("2028/03/14", 0.570, 0.650, 0.130, 0.026),
+    ("N02", 0.790, 0.650, 0.040, 0.026),
+    ("Blood Type", 0.345, 0.690, 0.095, 0.020),
+    ("Eyes Color", 0.500, 0.690, 0.095, 0.020),
+    ("O+", 0.345, 0.717, 0.040, 0.026),
+    ("BLACK", 0.500, 0.717, 0.090, 0.026),
+    ("DL Codes", 0.345, 0.763, 0.080, 0.020),
+    ("Conditions", 0.500, 0.763, 0.095, 0.020),
+    ("A,A1,B,B1,B2", 0.345, 0.790, 0.140, 0.026),
+    ("NONE", 0.500, 0.790, 0.060, 0.026),
+)
+
+
+def licence_blocks(*, extra=(), drop=()):
+    rows = [row for row in _LICENCE_ROWS if row[0] not in drop]
+    rows.extend(extra)
+    return [block(f"l{i}", text, x, y, w, h) for i, (text, x, y, w, h) in enumerate(rows)]
+
+
+def test_licence_reads_every_field_off_the_rows_below_its_labels():
+    fields = extract_fields(licence_blocks(), DRIVERS_LICENSE).fields
+
+    assert fields["full_name"].value == "DELA CRUZ, JUAN ANTONIO REYES"
+    assert fields["nationality"].value == "PHL"
+    assert fields["sex"].value == "M"
+    assert fields["birthdate"].value == "1990-03-14"
+    assert fields["weight_kg"].value == "68"
+    assert fields["height_cm"].value == "172"
+    assert fields["license_no"].value == "N02-24-123456"
+    assert fields["expiry"].value == "2028-03-14"
+    assert fields["agency_code"].value == "N02"
+    assert fields["blood_type"].value == "O+"
+    assert fields["eyes_color"].value == "BLACK"
+    assert fields["dl_codes"].value == "A,A1,B,B1,B2"
+    assert fields["conditions"].value == "NONE"
+
+
+def test_licence_label_does_not_adopt_the_next_label_on_its_row():
+    """"Sex" sits to the right of "Nationality"; "M" sits under it."""
+    fields = extract_fields(licence_blocks(), DRIVERS_LICENSE).fields
+
+    nationality = fields["nationality"]
+    assert nationality.value == "PHL"
+    # The block it came from is the one on the line below, not the row's next
+    # label and not that label's value.
+    assert len(nationality.block_ids) == 1
+
+
+def test_licence_address_keeps_the_line_it_wraps_onto():
+    address = extract_fields(licence_blocks(), DRIVERS_LICENSE).fields["address"]
+
+    assert address.value is not None
+    assert "MABINI" in address.value
+    assert "1109" in address.value
+    assert len(address.block_ids) == 2
+
+
+def test_licence_address_stops_at_the_next_label():
+    """The wrap must not run on into the licence number below it."""
+    address = extract_fields(licence_blocks(), DRIVERS_LICENSE).fields["address"]
+
+    assert "N02-24-123456" not in address.value
+    assert "EXPIRATION" not in address.value
+
+
+def test_licence_conditions_value_is_not_mistaken_for_a_label():
+    """NONE scores 75 against "name" — which is why "name" is not an anchor here.
+
+    Were it one, the conditions value would be filtered out as another field's
+    label and the field would come back empty.
+    """
+    fields = extract_fields(licence_blocks(), DRIVERS_LICENSE).fields
+    assert fields["conditions"].value == "NONE"
+
+
+def test_merged_label_row_yields_nothing_rather_than_the_rest_of_the_row():
+    """PP-OCR occasionally returns a whole label row as one block.
+
+    Matching "Nationality" at the head of it would leave "Sex Date of Birth
+    Weight (kg) Height(m)" standing as the value — and that passes a name
+    validator. Empty is the only acceptable answer.
+    """
+    merged = (
+        ("Nationality Sex Date of Birth Weight (kg) Height(m)",
+         0.345, 0.437, 0.575, 0.020),
+        ("PHL M 1990/03/14 68 1.72", 0.345, 0.473, 0.550, 0.024),
+    )
+    fields = extract_fields(
+        licence_blocks(
+            extra=merged,
+            drop={"Nationality", "Sex", "Date of Birth", "Weight (kg)",
+                  "Height(m)", "PHL", "M", "1990/03/14", "68", "1.72"},
+        ),
+        DRIVERS_LICENSE,
+    ).fields
+
+    for name in ("nationality", "sex", "birthdate", "weight_kg", "height_cm"):
+        assert fields[name].value is None, name
+        assert fields[name].warning
+
+
+def test_licence_field_table_is_bounded_to_the_licence():
+    result = extract_fields(licence_blocks(), DRIVERS_LICENSE)
+
+    assert list(result.fields) == [f.name for f in DRIVERS_LICENSE.fields]
+    # The generic table's names are not this card's.
+    assert "surname" not in result.fields
+    assert "id_number" not in result.fields
+
+
+# --- the back of the licence ------------------------------------------------
+
+# The back's own geometry. Two things here are not on the front: the serial
+# number is labelled upright while the donor and emergency blocks are printed
+# sideways, and OCR returns those as one "LABEL: VALUE" block each — which is
+# why they are read inline rather than by any geometry.
+_BACK_ROWS = (
+    ("I. DL CODES", 0.240, 0.170, 0.120, 0.022),
+    ("A MOTORCYCLE", 0.240, 0.195, 0.150, 0.020),
+    ("BE TRAILERS 3500KGS", 0.240, 0.320, 0.200, 0.020),
+    ("II.CONDITIONS:", 0.240, 0.380, 0.140, 0.022),
+    ("1.WEAR CORRECTIVE LENSES", 0.250, 0.410, 0.230, 0.020),
+    ("Serial Number", 0.700, 0.410, 0.130, 0.022),
+    ("512340987", 0.700, 0.450, 0.120, 0.028),
+    # Rotated text: tall, narrow boxes down the left edge, each carrying its
+    # own label.
+    ("III ORGAN DONATION:", 0.040, 0.610, 0.022, 0.160),
+    ("I WILL NOT DONATE ANY ORGAN", 0.060, 0.480, 0.022, 0.230),
+    ("IV.IN CASE OF EMERGENCY NOTIFY:", 0.090, 0.450, 0.022, 0.260),
+    ("NAME:MARIA S DELA CRUZ", 0.120, 0.540, 0.022, 0.200),
+    ("ADDRESS:123 MABINI ST QUEZON CITY", 0.150, 0.410, 0.022, 0.300),
+    ("TEL.NO.:09171234567", 0.180, 0.570, 0.022, 0.180),
+)
+
+
+def back_blocks(*, extra=(), drop=()):
+    rows = [row for row in _BACK_ROWS if row[0] not in drop]
+    rows.extend(extra)
+    return [block(f"k{i}", t, x, y, w, h) for i, (t, x, y, w, h) in enumerate(rows)]
+
+
+def test_back_reads_the_fields_the_holder_actually_owns():
+    fields = extract_fields(back_blocks(), DRIVERS_LICENSE, side="back").fields
+
+    assert fields["serial_number"].value == "512340987"
+    assert fields["organ_donation"].value == "WILL NOT DONATE"
+    assert fields["emergency_name"].value == "MARIA S DELA CRUZ"
+    assert fields["emergency_address"].value == "123 MABINI ST QUEZON CITY"
+    assert fields["emergency_phone"].value == "09171234567"
+
+
+def test_back_carries_only_the_back_fields():
+    result = extract_fields(back_blocks(), DRIVERS_LICENSE, side="back")
+
+    assert list(result.fields) == [f.name for f in DRIVERS_LICENSE.back_fields]
+    # The front's table is not consulted for this capture at all.
+    assert "license_no" not in result.fields
+    assert "full_name" not in result.fields
+
+
+def test_organ_donation_is_found_with_no_label_at_all():
+    """Its heading is rotated away from it, so nothing anchors by geometry.
+
+    Dropping the heading entirely must change nothing — the line is found by
+    its own wording.
+    """
+    fields = extract_fields(
+        back_blocks(drop={"III ORGAN DONATION:"}), DRIVERS_LICENSE, side="back"
+    ).fields
+    assert fields["organ_donation"].value == "WILL NOT DONATE"
+
+
+def test_legend_text_is_not_mistaken_for_the_donor_line():
+    """Most of the back is boilerplate; only one line mentions donating."""
+    donation = extract_fields(
+        back_blocks(drop={"I WILL NOT DONATE ANY ORGAN"}),
+        DRIVERS_LICENSE,
+        side="back",
+    ).fields["organ_donation"]
+
+    assert donation.value is None
+    assert donation.warning
+
+
+def test_each_face_has_its_own_label_vocabulary():
+    """The back's "NAME:" must not reach across to the front.
+
+    "NONE" — the Conditions value on the front — scores 75 against the anchor
+    "name", over the 74 threshold. Were the two faces' labels pooled, the
+    front's value would be filtered away as a label belonging to the back.
+    """
+    assert "name" in DRIVERS_LICENSE.anchor_vocabulary("back")
+    assert "name" not in DRIVERS_LICENSE.anchor_vocabulary("front")
+
+    front = extract_fields(licence_blocks(), DRIVERS_LICENSE, side="front").fields
+    assert front["conditions"].value == "NONE"
+
+
+def test_no_field_name_is_used_on_both_faces():
+    """Both faces merge into one field map, so the names have to be distinct."""
+    for document in DOCUMENTS:
+        names = [spec.name for spec in document.all_fields()]
+        assert len(names) == len(set(names)), document.id
+
+
+def test_every_type_answers_in_the_canonical_order():
+    """One order for every card, limited to the slots that card fills.
+
+    The guard a new type needs: the catalog, the review form and the response
+    all render `ordered_fields()`, so a type added with a slot misspelled or
+    claimed twice would quietly answer in a shape nothing else uses.
+    """
+    for document in DOCUMENTS:
+        ordered = document.ordered_fields()
+
+        ranks = [_canonical_rank(spec) for spec in ordered]
+        assert ranks == sorted(ranks), document.id
+
+        slots = [spec.canonical for spec in ordered if spec.canonical]
+        # Every slot named is one the order actually has, and no two fields on
+        # a card claim the same one.
+        assert all(
+            _CANONICAL_ALIASES.get(slot, slot) in CANONICAL_ORDER for slot in slots
+        ), document.id
+        assert len(slots) == len(set(slots)), document.id
+
+        # What the card carries that the order has no slot for is kept, after
+        # the canonical block, in the order the card prints it.
+        extras = [spec.name for spec in ordered if spec.canonical is None]
+        printed = [
+            spec.name for spec in document.all_fields() if spec.canonical is None
+        ]
+        assert extras == printed, document.id
+
+        # Nothing is lost on the way: the answer carries every declared field.
+        assert {spec.name for spec in ordered} == {
+            spec.name for spec in document.all_fields()
+        }, document.id
+
+
+def test_merged_licence_and_expiry_block_is_split_by_pattern():
+    """A real capture returns these two as one block — they share a line.
+
+    Without the pattern both fields come back empty: the licence validator
+    rejects the pair, and so does the date validator.
+    """
+    merged = (("K07-24-001409 2028/10/23", 0.345, 0.650, 0.372, 0.026),)
+    fields = extract_fields(
+        licence_blocks(
+            extra=merged, drop={"N02-24-123456", "2028/03/14"}
+        ),
+        DRIVERS_LICENSE,
+    ).fields
+
+    assert fields["license_no"].value == "K07-24-001409"
+    assert fields["expiry"].value == "2028-10-23"
+
+
+def test_a_pattern_never_costs_a_field_it_would_have_read():
+    """An unmatched pattern falls through to the whole candidate."""
+    fields = extract_fields(
+        licence_blocks(
+            extra=(("14 March 1990", 0.545, 0.473, 0.140, 0.024),),
+            drop={"1990/03/14"},
+        ),
+        DRIVERS_LICENSE,
+    ).fields
+
+    assert fields["birthdate"].value == "1990-03-14"
+
+
+# --- the national ID, and the QR code on its back ----------------------------
+
+
+def _philsys_front_blocks():
+    """The front's column: a bilingual label, its value under it, repeating."""
+    return [
+        block("b0", "3921-4408-7716-2085", 0.07, 0.24, 0.35, 0.06),
+        block("b1", "Apelyido/Last Name", 0.40, 0.30, 0.16, 0.03),
+        block("b2", "DELA CRUZ", 0.40, 0.35, 0.16, 0.045),
+        block("b3", "Mga Pangalan/Given Names", 0.40, 0.42, 0.23, 0.03),
+        block("b4", "JUAN ANTONIO", 0.40, 0.47, 0.21, 0.045),
+        block("b5", "Gitnang Apelyido/Middle Name", 0.40, 0.54, 0.25, 0.03),
+        block("b6", "REYES", 0.40, 0.59, 0.10, 0.045),
+        block("b7", "Petsa ng Kapanganakan/Date of Birth", 0.40, 0.66, 0.30, 0.03),
+        block("b8", "MARCH 14, 1990", 0.40, 0.71, 0.22, 0.045),
+    ]
+
+
+def test_the_national_id_anchors_downward_through_its_bilingual_labels():
+    fields = extract_fields(_philsys_front_blocks(), PHILSYS).fields
+
+    assert fields["last_name"].value == "DELA CRUZ"
+    assert fields["given_names"].value == "JUAN ANTONIO"
+    assert fields["middle_name"].value == "REYES"
+    assert fields["birthdate"].value == "1990-03-14"
+
+
+def test_the_card_number_is_found_without_a_label():
+    """It is printed alone above the photograph — there is no label to anchor to.
+
+    Sixteen digits in four groups is a shape nothing else on the card has, which
+    is what makes finding it by its own format safe here.
+    """
+    fields = extract_fields(_philsys_front_blocks(), PHILSYS).fields
+
+    assert fields["pcn"].value == "3921-4408-7716-2085"
+    assert fields["pcn"].label_block_id is None
+
+
+def test_a_national_id_label_is_never_read_as_its_neighbour_s_value():
+    """"Last Name" and "Middle Name" are one word apart and stacked together."""
+    fields = extract_fields(_philsys_front_blocks(), PHILSYS).fields
+
+    assert "MIDDLE" not in (fields["last_name"].value or "")
+    assert "GITNANG" not in (fields["middle_name"].value or "")
+
+
+def _read(**values):
+    return QrRead(values=values, raw={}, signed=True)
+
+
+def test_the_qr_fills_fields_from_the_other_capture():
+    """The point of reading it: it is on the back and speaks about the front."""
+    fields = {}
+
+    notes = merge_qr_fields(fields, _read(pcn="3921440877162085"), PHILSYS)
+
+    assert fields["pcn"].value == "3921-4408-7716-2085"
+    assert fields["pcn"].source == "barcode"
+    assert notes == ["qr_read"]
+
+
+def test_the_qr_outranks_the_print_and_says_when_they_differ():
+    fields = {
+        "last_name": ExtractedField(value="DELA CRVZ", confidence=0.8, source="ocr")
+    }
+
+    notes = merge_qr_fields(fields, _read(last_name="DELA CRUZ"), PHILSYS)
+
+    assert fields["last_name"].value == "DELA CRUZ"
+    assert fields["last_name"].source == "barcode"
+    # The reviewer is told what the card itself says, not just that something
+    # disagreed.
+    assert fields["last_name"].warning == 'the printed value reads "DELA CRVZ"'
+    assert "qr_disagrees_with_print" in notes
+
+
+def test_dropped_spaces_are_not_reported_as_a_disagreement():
+    """PP-OCR drops the spaces inside bold set text; the card did not.
+
+    Flagging this would fire on nearly every genuine scan and teach the reviewer
+    to ignore the one warning here worth reading.
+    """
+    fields = {
+        "last_name": ExtractedField(value="DELACRUZ", confidence=0.9, source="ocr")
+    }
+
+    notes = merge_qr_fields(fields, _read(last_name="DELA CRUZ"), PHILSYS)
+
+    assert fields["last_name"].value == "DELA CRUZ"
+    assert fields["last_name"].warning is None
+    assert notes == ["qr_read"]
+
+
+def test_a_payload_value_goes_through_the_same_validator_as_the_print():
+    """A QR is not a licence to skip validation — only to skip guessing."""
+    fields = {}
+
+    merge_qr_fields(fields, _read(sex="MALE", birthdate="1990-03-14"), PHILSYS)
+
+    assert fields["sex"].value == "M"
+    assert fields["birthdate"].value == "1990-03-14"
+
+
+def test_an_invalid_payload_value_never_displaces_a_printed_one():
+    fields = {
+        "pcn": ExtractedField(
+            value="3921-4408-7716-2085", confidence=0.9, source="ocr"
+        )
+    }
+
+    notes = merge_qr_fields(fields, _read(pcn="not-a-number"), PHILSYS)
+
+    assert fields["pcn"].value == "3921-4408-7716-2085"
+    assert fields["pcn"].source == "ocr"
+    assert "qr_value_rejected" in notes
+
+
+def test_a_payload_key_this_type_does_not_declare_is_dropped():
+    fields = {}
+
+    merge_qr_fields(fields, _read(licence_no="N02-24-123456"), PHILSYS)
+
+    assert fields == {}
+
+
+def test_an_unread_qr_leaves_the_printed_fields_alone():
+    fields = {"pcn": ExtractedField(value="3921-4408-7716-2085", source="ocr")}
+
+    notes = merge_qr_fields(fields, QrRead(note="qr_not_found"), PHILSYS)
+
+    assert fields["pcn"].source == "ocr"
+    assert notes == ["qr_not_found"]
