@@ -46,6 +46,7 @@ from .validate import (
     ValidationResult,
     mrz_check_ok,
     mrz_date_to_iso,
+    validate_name,
 )
 
 # Fuzzy threshold for label matching. OCR reads "Sumame" for "Surname" and
@@ -144,6 +145,8 @@ def extract_fields(
             layout = "stacked"
 
     for field_spec in field_specs:
+        if field_spec.derived:
+            continue
         existing = fields.get(field_spec.name)
         if existing is not None and existing.value is not None:
             continue
@@ -168,11 +171,95 @@ def extract_fields(
         else:
             fields[field_spec.name] = resolved
 
+    for field_spec in field_specs:
+        if field_spec.split_name and field_spec.name in fields:
+            fields.update(_split_surname_first(fields.pop(field_spec.name)))
+
     return ExtractResult(
         fields={f.name: fields[f.name] for f in field_specs if f.name in fields},
         layout=layout,
         notes=notes,
     )
+
+
+# A split the card does not mark is a guess, so it is capped under the review
+# threshold: the reviewer is asked to confirm it whatever the OCR score was.
+NAME_SPLIT_GUESS_CONFIDENCE = 0.5
+
+
+def _split_surname_first(line: ExtractedField) -> dict[str, ExtractedField]:
+    """Split "SURNAME, FIRST MIDDLE" into last_name, first_name, middle_name.
+
+    The comma is printed, so the surname is a read. The boundary between first
+    and middle name is not: "KITTS REY MATABARAN" is as likely a two-word first
+    name as a two-word middle name ("DELA CRUZ"). Philippine middle names are
+    usually the mother's single-word maiden surname, so the last word is taken
+    as the middle name — and both parts are flagged as the guess they are.
+    """
+
+    def part(value: str | None, confidence: float, warning: str | None) -> ExtractedField:
+        return ExtractedField(
+            value=value,
+            confidence=confidence if value is not None else 0.0,
+            source=line.source,
+            warning=warning,
+            block_ids=list(line.block_ids),
+            label_block_id=line.label_block_id,
+        )
+
+    if line.value is None:
+        missing = part(None, 0.0, line.warning)
+        return {
+            "last_name": missing,
+            "first_name": missing.model_copy(),
+            "middle_name": missing.model_copy(),
+        }
+
+    surname, comma, given = line.value.partition(",")
+    if not comma:
+        # The value stays in the warning, so the reviewer still has the read.
+        warning = (
+            f'read "{line.value}" but found no comma marking where the surname '
+            "ends, so the name was not split"
+        )
+        return {
+            "last_name": part(None, 0.0, warning),
+            "first_name": part(None, 0.0, warning),
+            "middle_name": part(None, 0.0, warning),
+        }
+
+    last = validate_name(surname)
+    last_name = part(
+        last.value,
+        round(line.confidence * last.confidence_factor, 4),
+        last.warning,
+    )
+
+    words = given.replace(",", " ").split()
+    guess = min(line.confidence, NAME_SPLIT_GUESS_CONFIDENCE)
+    if not words:
+        warning = "nothing was read after the surname"
+        first_name = part(None, 0.0, warning)
+        middle_name = part(None, 0.0, warning)
+    elif len(words) == 1:
+        # Either no middle name, or OCR ran the given names together — it
+        # drops the spaces in bold set text often. Either way, worth a look.
+        first_name = part(
+            words[0],
+            guess,
+            "only one given name was read; if the card prints a middle name, "
+            "OCR may have run it into this one",
+        )
+        middle_name = part(None, 0.0, "no middle name was read after the first name")
+    else:
+        warning = (
+            "guessed: the card does not mark where the middle name begins, so "
+            "the last word was taken as the middle name"
+        )
+        first_name = part(" ".join(words[:-1]), guess, warning)
+        middle_name = part(words[-1], guess, warning)
+
+    return {"last_name": last_name, "first_name": first_name, "middle_name": middle_name}
 
 
 # A QR payload is recovered exactly or not at all — Reed-Solomon leaves no room

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from app.documents import (
+    _CANONICAL_ALIASES,
     CANONICAL_ORDER,
     DOCUMENTS,
     DRIVERS_LICENSE,
     PHILHEALTH,
     PHILSYS,
-    _CANONICAL_ALIASES,
     _canonical_rank,
 )
 from app.extract import extract_fields, merge_qr_fields
@@ -486,7 +486,9 @@ def licence_blocks(*, extra=(), drop=()):
 def test_licence_reads_every_field_off_the_rows_below_its_labels():
     fields = extract_fields(licence_blocks(), DRIVERS_LICENSE).fields
 
-    assert fields["full_name"].value == "DELA CRUZ, JUAN ANTONIO REYES"
+    assert fields["last_name"].value == "DELA CRUZ"
+    assert fields["first_name"].value == "JUAN ANTONIO"
+    assert fields["middle_name"].value == "REYES"
     assert fields["nationality"].value == "PHL"
     assert fields["sex"].value == "M"
     assert fields["birthdate"].value == "1990-03-14"
@@ -568,10 +570,79 @@ def test_merged_label_row_yields_nothing_rather_than_the_rest_of_the_row():
 def test_licence_field_table_is_bounded_to_the_licence():
     result = extract_fields(licence_blocks(), DRIVERS_LICENSE)
 
-    assert list(result.fields) == [f.name for f in DRIVERS_LICENSE.fields]
+    assert list(result.fields) == [
+        f.name for f in DRIVERS_LICENSE.fields if not f.split_name
+    ]
     # The generic table's names are not this card's.
     assert "surname" not in result.fields
     assert "id_number" not in result.fields
+
+
+# --- the licence's name line, split -----------------------------------------
+
+
+def _licence_name(text: str):
+    blocks = licence_blocks(
+        drop={"DELA CRUZ, JUAN ANTONIO REYES"},
+        extra=((text, 0.345, 0.390, 0.455, 0.030),),
+    )
+    return extract_fields(blocks, DRIVERS_LICENSE).fields
+
+
+def test_licence_name_line_is_answered_as_its_parts_not_whole():
+    """The parts are the record; the whole line would go stale on an edit."""
+    fields = _licence_name("RUBIO, KITTS REY MATABARAN")
+
+    assert "full_name" not in fields
+    assert fields["last_name"].value == "RUBIO"
+    assert fields["first_name"].value == "KITTS REY"
+    assert fields["middle_name"].value == "MATABARAN"
+    # All three point at the line they came from, for the review overlay.
+    assert fields["last_name"].block_ids == fields["first_name"].block_ids
+
+
+def test_licence_surname_is_a_read_but_the_middle_name_is_a_flagged_guess():
+    fields = _licence_name("RUBIO, KITTS REY MATABARAN")
+
+    # The comma is printed, so the surname is as trustworthy as the read.
+    assert fields["last_name"].warning is None
+    assert fields["last_name"].confidence > 0.85
+    # Nothing marks where the middle name begins, so the split is held under
+    # the review threshold whatever the OCR score was.
+    for name in ("first_name", "middle_name"):
+        assert fields[name].confidence < 0.85, name
+        assert "guessed" in fields[name].warning, name
+
+
+def test_licence_name_without_a_comma_is_not_split_at_all():
+    """Without the comma there is no read of the surname, only a guess."""
+    fields = _licence_name("RUBIO KITTS REY MATABARAN")
+
+    for name in ("last_name", "first_name", "middle_name"):
+        assert fields[name].value is None, name
+        # The read survives in the warning, so the reviewer can still type it.
+        assert "RUBIO KITTS REY MATABARAN" in fields[name].warning, name
+
+
+def test_licence_name_with_one_given_word_leaves_the_middle_name_blank():
+    """OCR runs bold set words together, so one word may really be two."""
+    fields = _licence_name("RUBIO,KITTSREYMATABARAN")
+
+    assert fields["last_name"].value == "RUBIO"
+    assert fields["first_name"].value == "KITTSREYMATABARAN"
+    assert fields["first_name"].confidence < 0.85
+    assert "run it into this one" in fields["first_name"].warning
+    assert fields["middle_name"].value is None
+
+
+def test_licence_name_parts_are_blank_when_the_line_is_not_found():
+    fields = extract_fields(
+        licence_blocks(drop={"DELA CRUZ, JUAN ANTONIO REYES"}), DRIVERS_LICENSE
+    ).fields
+
+    for name in ("last_name", "first_name", "middle_name"):
+        assert fields[name].value is None, name
+        assert fields[name].warning, name
 
 
 # --- the back of the licence ------------------------------------------------
@@ -698,9 +769,10 @@ def test_every_type_answers_in_the_canonical_order():
         ]
         assert extras == printed, document.id
 
-        # Nothing is lost on the way: the answer carries every declared field.
+        # Nothing is lost on the way: the answer carries every declared field
+        # but a name line that is answered as its parts instead.
         assert {spec.name for spec in ordered} == {
-            spec.name for spec in document.all_fields()
+            spec.name for spec in document.all_fields() if not spec.split_name
         }, document.id
 
 

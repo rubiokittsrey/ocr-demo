@@ -128,7 +128,7 @@ Currently supported:
 | id | fields |
 | --- | --- |
 | `philhealth` | PIN, name, date of birth, sex, address |
-| `drivers_license` | **front:** name, nationality, sex, date of birth, weight, height, address, licence number, expiration date, agency code, blood type, eyes colour, DL codes, conditions<br>**back:** serial number, organ donation, emergency contact name / address / number |
+| `drivers_license` | **front:** last name, first name, middle name (split from one printed line), nationality, sex, date of birth, weight, height, address, licence number, expiration date, agency code, blood type, eyes colour, DL codes, conditions<br>**back:** serial number, organ donation, emergency contact name / address / number |
 | `philsys` | **front:** card number, last name, given names, middle name, suffix, date of birth, address<br>**back:** date of issue, sex, blood type, marital status, place of birth<br>**QR:** name, suffix, date of birth, sex, place of birth, card number, date of issue |
 | `generic` | surname, given names, middle name, date of birth, sex, nationality, ID number, expiry, address — plus passport MRZ |
 
@@ -159,9 +159,22 @@ review form, the confirmed list and the `fields` map of every scan response all
 take it from there.
 
 Two of these cards print the name as one line — `RUBIO, KITTS REY MATABARAN` —
-and nothing on the card marks where the middle name begins. That field stays one
-field and sorts where the name group starts. Splitting it would be a guess
-dressed as a read.
+and the two handle it differently.
+
+- **PhilHealth** answers it as one field, `full_name`, sorted where the name
+  group starts.
+- **The licence** answers it split into `last_name`, `first_name` and
+  `middle_name`, and does not offer the whole line. The printed comma marks where
+  the surname ends, so the surname is a read. Nothing marks where the middle name
+  begins, so the last word is taken as the middle name: Philippine middle names
+  are usually the mother's one-word maiden surname, but "DELA CRUZ" exists. Both
+  given-name parts are capped at confidence 0.5, so the reviewer is always asked
+  to confirm the split whatever the OCR score was. A line with no comma is not
+  split, and the read value appears in the warning instead. See
+  `_split_surname_first` in `extract.py`.
+
+Only the parts are answered because a whole line kept beside them would go stale
+as soon as a reviewer corrected one of them.
 
 Height is the one value converted on the way out: the licence prints metres
 (`1.60`), the record answers centimetres (`160`). Parsing still follows the
@@ -458,9 +471,10 @@ reason.
 
 **The PhilHealth field list and stack order come from one photographed card.**
 PIN, name, date of birth, sex, and address are what that card shows, in that
-order; the name is one line, surname first, and it is kept as one field rather
-than split, because splitting it would invent structure the card does not
-have. A card whose stack is ordered differently will mis-assign every line
+order; the name is one line, surname first, and it is kept as one field. The
+licence splits the same kind of line, but only with the split flagged as a
+guess (see [Document types](#document-types)); PhilHealth has not had that
+change made. A card whose stack is ordered differently will mis-assign every line
 below the point where it diverges — silently, since each value still validates.
 Check the order against a handful of real cards before this is used for real,
 and note that `backend/samples/philhealth.jpg` is drawn from the same single

@@ -159,10 +159,14 @@ def test_document_catalog_carries_the_licence_and_its_field_order(client):
 
     assert licence["label"] == "Driver's License"
     names = [f["name"] for f in licence["fields"]]
-    # The canonical order. This is the fullest of the types: the only one that
-    # fills every slot but place of birth and the name parts.
-    assert names[:11] == [
-        "full_name",
+    # The canonical order. The card prints one name line, but it is answered
+    # split, so the name slots are filled — all but the suffix — and the line
+    # itself is not offered.
+    assert "full_name" not in names
+    assert names[:13] == [
+        "first_name",
+        "middle_name",
+        "last_name",
         "address",
         "birthdate",
         "sex",
@@ -176,11 +180,11 @@ def test_document_catalog_carries_the_licence_and_its_field_order(client):
     ]
     # Then what the card carries that the canonical order has no slot for, in
     # the order the card prints it.
-    assert names[11] == "license_no"
+    assert names[13] == "license_no"
     assert "dl_codes" in names
     # Weight and height are blank on plenty of genuine cards.
     optional = {f["name"] for f in licence["fields"] if not f["required"]}
-    assert {"weight_kg", "height_cm", "address"} <= optional
+    assert {"weight_kg", "height_cm", "address", "middle_name"} <= optional
 
 
 def test_catalog_says_which_types_are_captured_twice(client):
@@ -194,7 +198,7 @@ def test_catalog_says_which_types_are_captured_twice(client):
     # printed on the back but belongs in the middle of the record — so a field
     # says which capture it came from rather than being grouped by it.
     sides = {f["name"]: f["side"] for f in licence["fields"]}
-    assert sides["full_name"] == "front"
+    assert sides["last_name"] == "front"
     assert sides["emergency_phone"] == "back"
     assert sides["serial_number"] == "back"
 

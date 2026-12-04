@@ -292,8 +292,10 @@ def test_drivers_license_capture_reads_its_own_fields(engine, settings, sample):
 
     fields = result.fields
     # PP-OCR drops the spaces inside bold set text on this render, so the
-    # comparison is on the characters, not the spacing.
-    assert fields["full_name"].value.replace(" ", "") == "DELACRUZ,JUANANTONIOREYES"
+    # given names may arrive as one word; how they split is a guess either way.
+    assert fields["last_name"].value.replace(" ", "") == "DELACRUZ"
+    given = f"{fields['first_name'].value}{fields['middle_name'].value or ''}"
+    assert given.replace(" ", "") == "JUANANTONIOREYES"
     assert fields["nationality"].value == "PHL"
     assert fields["sex"].value == "M"
     assert fields["birthdate"].value == "1990-03-14"

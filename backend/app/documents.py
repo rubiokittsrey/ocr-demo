@@ -80,6 +80,14 @@ class FieldSpec:
     # number, a PhilSys card number — which is answered after the canonical
     # block rather than dropped.
     canonical: str | None = None
+    # The value is one "SURNAME, GIVEN NAMES" line, read only to be split into
+    # the type's last_name / first_name / middle_name fields. It is never
+    # answered itself: the parts are the record, and a whole line kept beside
+    # them would go stale the moment a reviewer corrects one.
+    split_name: bool = False
+    # Filled from another field's read, never from the card directly — so
+    # extraction does not look for it.
+    derived: bool = False
 
 
 @dataclass(frozen=True)
@@ -144,7 +152,8 @@ class DocumentSpec:
         reads `fields_for` in card order: this order is for the answer, not
         for the read.
         """
-        return tuple(sorted(self.all_fields(), key=_canonical_rank))
+        answered = (f for f in self.all_fields() if not f.split_name)
+        return tuple(sorted(answered, key=_canonical_rank))
 
     def side_of(self, field_name: str) -> str:
         return "back" if any(f.name == field_name for f in self.back_fields) else "front"
@@ -192,10 +201,9 @@ CANONICAL_ORDER: tuple[str, ...] = (
     "contact_person_phone_no",
 )
 
-# Two of these cards print the name as one line — "RUBIO, KITTS REY MATABARAN"
-# — and nothing on the card marks where the middle name begins. Splitting it
-# would be a guess dressed as a read, so the combined field stays one field and
-# sorts where the name group starts.
+# The PhilHealth card prints the name as one line — "RUBIO, KITTS REY
+# MATABARAN" — and answers it as one field, sorted where the name group starts.
+# The licence prints the same line but answers it split (see `split_name`).
 _CANONICAL_ALIASES: dict[str, str] = {"full_name": "first_name"}
 
 _CANONICAL_INDEX: dict[str, int] = {
@@ -328,7 +336,36 @@ DRIVERS_LICENSE = DocumentSpec(
             # row match as a *prefix* of itself, leaving "First Name, Middle
             # Name" standing as the value — which validates as a name.
             anchors=("last name, first name, middle name",),
-            hint="As printed: SURNAME, FIRST MIDDLE",
+            # The comma marks where the surname ends, so that part is a read.
+            # Nothing marks where the middle name begins — see
+            # `_split_surname_first` — so that part is a flagged guess.
+            split_name=True,
+        ),
+        FieldSpec(
+            name="first_name",
+            label="First name",
+            canonical="first_name",
+            validator="name",
+            derived=True,
+            hint="Split from the name line — check against the card",
+        ),
+        FieldSpec(
+            name="middle_name",
+            label="Middle name",
+            canonical="middle_name",
+            validator="name",
+            derived=True,
+            # Not everyone has one.
+            required=False,
+            hint="Split from the name line — check against the card",
+        ),
+        FieldSpec(
+            name="last_name",
+            label="Last name",
+            canonical="last_name",
+            validator="name",
+            derived=True,
+            hint="Everything before the comma",
         ),
         FieldSpec(
             name="nationality",
